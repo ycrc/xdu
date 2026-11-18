@@ -548,6 +548,26 @@ xdu-du -i /var/lib/xdu/home -s -h -u projects/big
 
 `-h` is `--human-readable`, as in `du`; help is `--help`.
 
+### Usage Reports with xdu-report
+
+`xdu-report` summarizes an index four ways, largest first, as a table, CSV or JSON:
+
+```bash
+xdu-report ext   -i /var/lib/xdu/project -n 30            # usage by file extension
+xdu-report owner -i /var/lib/xdu/project --by group       # per user, group, or user,group
+xdu-report age   -i /var/lib/xdu/project --buckets 90,365,1095
+xdu-report cold 730 -i /var/lib/xdu/project --max-depth 3 # directories untouched for 2 years
+```
+
+`ext` keeps a compression suffix with the extension before it (`fastq.gz`) and counts names with
+no type, dotfiles and hash-like suffixes as `(none)`. `cold` lists the highest directories whose
+every file is older than the cutoff, once per cold subtree, with the user owning most of its bytes.
+`age` and `cold` judge by mtime unless `--time atime` or `--time ctime` is given: atime is only as
+good as the filesystem's updates of it, and a backup or migration that reads every file resets it
+for the whole tree. Every `xdu-find` scope applies (`-u`, `-p`, sizes, `--owner`, `--group`).
+Over an index built with `--mirror-permissions`, an ordinary user's reports cover the partitions
+they can read, and root's cover the whole tree.
+
 ### Comparing Indexes with xdu-diff
 
 The `xdu-diff` command compares two local indexes of the same tree taken at different times—for

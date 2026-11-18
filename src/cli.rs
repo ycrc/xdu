@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Arguments for `xdu` — the filesystem indexer.
 #[derive(Parser, Debug)]
@@ -623,4 +623,175 @@ pub struct XduMvArgs {
     /// Prefix stripped from each indexed path to form its place under --into
     #[arg(long, value_name = "DIR", default_value = "/")]
     pub root: PathBuf,
+}
+
+/// Arguments for `xdu-report` — usage summaries over an index.
+#[derive(Parser, Debug)]
+#[command(
+    name = "xdu-report",
+    version,
+    about = "Summarize a file metadata index: usage by extension, owner and age, and cold \
+             directories",
+    after_help = "Examples:
+  xdu-report ext -i /index/project --top 30
+  xdu-report owner -i /index/project --by group
+  xdu-report age -i /index/project -u alice --buckets 90,365,1095
+  xdu-report cold 730 -i /index/project --max-depth 3
+  xdu-report owner -i /index/project --by user,group -f csv > usage.csv"
+)]
+pub struct XduReportArgs {
+    #[command(subcommand)]
+    pub report: ReportKind,
+
+    #[command(flatten)]
+    pub common: ReportCommonArgs,
+}
+
+/// The report to produce.
+#[derive(Subcommand, Debug)]
+pub enum ReportKind {
+    /// Usage by file extension, largest first. A compression suffix keeps the extension
+    /// before it (fastq.gz), and names with no extension count as (none)
+    Ext,
+    /// Usage per user, group, or user and group pair, largest first
+    Owner {
+        /// What to group by
+        #[arg(long, value_enum, default_value = "user")]
+        by: OwnerBy,
+    },
+    /// Usage per age bucket of the --time field
+    Age {
+        /// Bucket edges in days, ascending: 30,90 makes <30, 30-90 and >=90
+        #[arg(
+            long,
+            value_name = "DAYS,...",
+            default_value = "30,90,180,365,730,1095",
+            value_parser = parse_bucket_edges
+        )]
+        buckets: BucketEdges,
+    },
+    /// The highest directories whose every file is older than DAYS by the --time field,
+    /// largest first, each with its largest owner and that owner's group
+    Cold {
+        /// Age in days every file below a directory must exceed
+        #[arg(value_name = "DAYS")]
+        days: u64,
+
+        /// Deepest directory level considered, counted from the crawl root
+        #[arg(long, value_name = "N", default_value_t = 4)]
+        max_depth: usize,
+    },
+}
+
+/// The grouping of `xdu-report owner`.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerBy {
+    User,
+    Group,
+    #[value(name = "user,group")]
+    UserGroup,
+}
+
+/// The timestamp `xdu-report age` buckets by and `xdu-report cold` judges by.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeField {
+    Atime,
+    Mtime,
+    Ctime,
+}
+
+impl TimeField {
+    /// The index column holding this time.
+    pub fn column(self) -> &'static str {
+        match self {
+            TimeField::Atime => "atime",
+            TimeField::Mtime => "mtime",
+            TimeField::Ctime => "ctime",
+        }
+    }
+}
+
+/// How `xdu-report` prints a report.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportFormat {
+    /// Aligned columns with human-readable sizes and dates
+    Table,
+    /// A header row, then raw values: bytes, epoch seconds, fractions
+    Csv,
+    /// One JSON array of objects with raw values
+    Json,
+}
+
+/// Ascending bucket edges in days, parsed from `30,90,365`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BucketEdges(pub Vec<u64>);
+
+fn parse_bucket_edges(s: &str) -> Result<BucketEdges, String> {
+    let edges = s
+        .split(',')
+        .map(|p| {
+            p.trim()
+                .parse::<u64>()
+                .map_err(|_| format!("'{}' is not a number of days", p.trim()))
+        })
+        .collect::<Result<Vec<u64>, String>>()?;
+    if edges.is_empty() || edges.windows(2).any(|w| w[0] >= w[1]) || edges[0] == 0 {
+        return Err("bucket edges must be positive and strictly ascending, e.g. 30,90,365".into());
+    }
+    Ok(BucketEdges(edges))
+}
+
+/// The options every `xdu-report` report takes, accepted before or after the report name.
+#[derive(Args, Debug)]
+pub struct ReportCommonArgs {
+    /// Path to the Parquet index directory, or s3://BUCKET/PREFIX (cold takes a local index)
+    #[arg(short, long, value_name = "DIR", env = "XDU_INDEX", global = true)]
+    pub index: Option<PathBuf>,
+
+    /// Restrict to one partition (a top-level directory, or a nested path like
+    /// projects/big), including the partitions nested below it
+    #[arg(short = 'u', long, value_name = "NAME", global = true)]
+    pub partition: Option<String>,
+
+    /// Count only paths matching this glob (e.g. '*.bam'); see --regex
+    #[arg(short, long, value_name = "PATTERN", global = true)]
+    pub pattern: Option<String>,
+
+    /// Interpret --pattern as a regular expression instead of a glob
+    #[arg(long, global = true)]
+    pub regex: bool,
+
+    /// Count only files of at least this size (e.g. 1M, 10G)
+    #[arg(long, value_name = "SIZE", global = true)]
+    pub min_size: Option<String>,
+
+    /// Count only files of at most this size
+    #[arg(long, value_name = "SIZE", global = true)]
+    pub max_size: Option<String>,
+
+    /// Count only files owned by this user (name or numeric uid)
+    #[arg(long, value_name = "USER", global = true)]
+    pub owner: Option<String>,
+
+    /// Count only files owned by this group (name or numeric gid)
+    #[arg(long, value_name = "GROUP", global = true)]
+    pub group: Option<String>,
+
+    /// The time age and cold judge by, and the newest column shows
+    #[arg(long, value_enum, default_value = "mtime", global = true)]
+    pub time: TimeField,
+
+    /// Rows to print, largest first; 0 prints all (age prints every bucket)
+    #[arg(
+        short = 'n',
+        long,
+        value_name = "N",
+        default_value_t = 20,
+        global = true
+    )]
+    pub top: usize,
+
+    /// Output format
+    #[arg(short, long, value_enum, default_value = "table", global = true)]
+    pub format: ReportFormat,
 }

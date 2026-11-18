@@ -7,6 +7,7 @@ pub mod diff;
 pub mod engine;
 pub mod layout;
 pub mod relocate;
+pub mod report;
 pub mod s3;
 pub mod select;
 pub mod view_query;

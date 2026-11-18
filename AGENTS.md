@@ -30,7 +30,7 @@ statement, `src/diff.rs`, and `src/select.rs`. `find_tests`, `rm_tests` and `vie
 for the three tools (and the S3 wire tier for `xdu-find` and `xdu-view` over `s3://`),
 `cp_tests`/`mv_tests` for the engine.
 
-Nine binaries (`Cargo.toml [[bin]]`), eight user-facing plus one build helper:
+Ten binaries (`Cargo.toml [[bin]]`), nine user-facing plus one build helper:
 
 | Binary | Role |
 |--------|------|
@@ -42,6 +42,7 @@ Nine binaries (`Cargo.toml [[bin]]`), eight user-facing plus one build helper:
 | **`xdu-mv`** | **Destructive at the source**: bulk move of the matching files into a tree under `--into` by a no-replace rename, or, to another filesystem, by a flushed copy and then the source's removal; `--safe` re-checks every filter. |
 | **`xdu-du`** | `du`-style totals per top-level directory or per path prefix, from the index. |
 | **`xdu-diff`** | Compares two local indexes of one tree (e.g. two snapshots) by path relative to each crawl root. |
+| **`xdu-report`** | Usage summaries over an index: by extension, by user/group, by age bucket, and the highest cold directories. |
 | **`gen-completions`** | Dev helper — emits bash+zsh completions from the `src/cli.rs` clap structs. |
 
 The index schema is deliberately minimal: `path` (UTF-8), `size` (INT64 bytes), `uid`,
@@ -352,6 +353,8 @@ src/
                  # (view_query::Compare), out of the bin so tests reach them
   layout.rs      # nested partitions: SplitSpec, the _xdu.json Manifest, resolve_split_points,
                  # list_partitions, partition_key_sql/top_level_key_sql
+  report.rs      # xdu-report's four statements (extension, owner, age bucket, cold directories)
+                 # and Table, which renders one report as text, CSV or JSON
   diff.rs        # index comparison SQL shared by xdu-diff and xdu-view --compare: DiffSide,
                  # DiffUnit, diff_units, discover_index_root
   bin/xdu.rs     # indexer: shared-rayon-pool concurrent walk, driver threads, thread::scope error
@@ -363,6 +366,7 @@ src/
   bin/xdu-mv.rs     # bulk move: thin, calls relocate::run_mv
   bin/xdu-du.rs     # du-style totals
   bin/xdu-diff.rs   # compare two local indexes
+  bin/xdu-report.rs # usage reports: thin, calls report.rs
   bin/gen-completions.rs   # emits share/ completions from cli.rs
 tests/           # crawl_tests.rs, rm_tests.rs, cp_tests.rs, mv_tests.rs, offline_tests.rs
                  # (integration); common/ = shared helpers
@@ -556,6 +560,11 @@ pinned `httpfs`, with the glob a bound parameter (`lib::parquet_source`); `xdu-r
   [-s/--sort name|delta|shrink|abs] [-l N] [-a] [--absolute] [-h] [--csv] OLD NEW` — in both, `-h`
   is `--human-readable` and help is `--help` alone; `xdu-diff` takes local indexes only and exits
   0/1/2 like `diff`.
+- `xdu-report ext|owner [--by user|group|user,group]|age [--buckets DAYS,...]|cold DAYS
+  [--max-depth N]` with `-i/--index DIR|s3://BUCKET/PREFIX (env XDU_INDEX) [-u NAME] [-p PATTERN]
+  [--regex] [--min/max-size] [--owner] [--group] [--time atime|mtime|ctime (dflt mtime)]
+  [-n/--top N] [-f/--format table|csv|json]`, accepted before or after the report; `cold` takes a
+  local index.
 - An `s3://` locator (lowercase scheme only) takes its credentials, region and endpoint from the
   `AWS_*` variables and the shared credentials and config files, through `s3::S3Settings::resolve`,
   the one resolver both directions use. The readers need the pinned `httpfs` from
