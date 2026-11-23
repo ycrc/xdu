@@ -9,8 +9,8 @@ use clap::CommandFactory;
 use clap_complete::aot::{Bash, Zsh, generate_to};
 
 use xdu::cli::{
-    XduArgs, XduCpArgs, XduDiffArgs, XduDuArgs, XduFindArgs, XduMvArgs, XduReportArgs, XduRmArgs,
-    XduViewArgs,
+    XduArgs, XduCpArgs, XduDiffArgs, XduDuArgs, XduFindArgs, XduMvArgs, XduQueryArgs,
+    XduReportArgs, XduRmArgs, XduViewArgs,
 };
 
 fn main() {
@@ -39,6 +39,7 @@ fn main() {
         ("xdu-du", XduDuArgs::command),
         ("xdu-diff", XduDiffArgs::command),
         ("xdu-report", XduReportArgs::command),
+        ("xdu-query", XduQueryArgs::command),
     ];
 
     for (name, command_fn) in &binaries {

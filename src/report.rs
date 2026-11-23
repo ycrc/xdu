@@ -22,6 +22,14 @@ pub enum Cell {
     Share(f64),
     /// Epoch seconds, printed as a UTC date.
     Date(i64),
+    /// Epoch seconds, printed as a UTC date and time.
+    Time(i64),
+    /// An integer printed as it is: an id, a year, a number of days.
+    Int(i64),
+    /// A measurement that need not be whole: a mean, a deviation.
+    Number(f64),
+    /// No value: an aggregate over no rows.
+    Null,
 }
 
 /// A finished report: a title for the table format, column names, and rows of cells.
@@ -108,8 +116,13 @@ impl Table {
                 for (name, cell) in self.columns.iter().zip(r) {
                     let v = match cell {
                         Cell::Text(s) => serde_json::json!(s),
-                        Cell::Count(n) | Cell::Bytes(n) | Cell::Date(n) => serde_json::json!(n),
-                        Cell::Share(f) => serde_json::json!(f),
+                        Cell::Count(n)
+                        | Cell::Bytes(n)
+                        | Cell::Date(n)
+                        | Cell::Time(n)
+                        | Cell::Int(n) => serde_json::json!(n),
+                        Cell::Share(f) | Cell::Number(f) => serde_json::json!(f),
+                        Cell::Null => serde_json::Value::Null,
                     };
                     obj.insert(name.to_string(), v);
                 }
@@ -120,25 +133,36 @@ impl Table {
     }
 }
 
-fn human(c: &Cell) -> String {
+/// A cell as the table format prints it.
+pub fn human(c: &Cell) -> String {
     match c {
         Cell::Text(s) => s.clone(),
         Cell::Count(n) => group_thousands(*n),
         Cell::Bytes(n) => format_bytes((*n).max(0) as u64),
         Cell::Share(f) => format!("{:.1}%", f * 100.0),
         Cell::Date(t) => format_epoch(*t).chars().take(10).collect(),
+        Cell::Time(t) => format_epoch(*t),
+        Cell::Int(n) => n.to_string(),
+        Cell::Number(f) => format!("{f:.2}"),
+        Cell::Null => "-".into(),
     }
 }
 
-fn raw(c: &Cell) -> String {
+/// A cell as CSV and TSV print it: bytes, epoch seconds and fractions, unformatted.
+pub fn raw(c: &Cell) -> String {
     match c {
         Cell::Text(s) => s.clone(),
-        Cell::Count(n) | Cell::Bytes(n) | Cell::Date(n) => n.to_string(),
+        Cell::Count(n) | Cell::Bytes(n) | Cell::Date(n) | Cell::Time(n) | Cell::Int(n) => {
+            n.to_string()
+        }
         Cell::Share(f) => format!("{f:.6}"),
+        Cell::Number(f) => f.to_string(),
+        Cell::Null => String::new(),
     }
 }
 
-fn csv_field(s: &str) -> String {
+/// A CSV field, quoted only when it holds a comma, a quote or a line break.
+pub fn csv_field(s: &str) -> String {
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {

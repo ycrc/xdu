@@ -795,3 +795,125 @@ pub struct ReportCommonArgs {
     #[arg(short, long, value_enum, default_value = "table", global = true)]
     pub format: ReportFormat,
 }
+
+/// Arguments for `xdu-query` — filter, group and aggregate an index.
+#[derive(Parser, Debug)]
+#[command(
+    name = "xdu-query",
+    version,
+    about = "Query a file metadata index: filter on any column, group, and aggregate",
+    after_help = "Filter values: OP:VALUE (eq ne gt ge lt le), a range A..B (A <= x < B, either \
+                  end optional), or a comma list (any of). not: negates. Times take older:AGE, \
+                  newer:AGE, before:DATE, after:DATE or DATE..DATE; AGE is a number with h, d, w \
+                  or y (bare is days), DATE is YYYY-MM-DD[THH:MM[:SS]] in UTC.
+
+Expressions in --select, --group-by, --having and --sort: the columns path size uid gid mode \
+atime mtime ctime; the keys user group ext dir dir(N) partition top year(T) month(T) age(T) \
+age(T,D1,D2,...) sizeclass oct(mode); the aggregates count() sum(X) min(X) max(X) mean(X) \
+median(X) p(X,Q) stddev(X) distinct(X) share(X).
+
+Examples:
+  xdu-query -i /index/project --gid 777 --size gt:10G -g uid -s 'uid,sum(size)'
+  xdu-query -i /index/project -g user --having 'sum(size) ge:1T'
+  xdu-query -i /index/project -g ext -s 'ext,count(),sum(size),median(size),p(size,90)' -l 20
+  xdu-query -i /index/project -u alice -g 'year(mtime)' --sort 'year(mtime)'
+  xdu-query -i /index/project --mode /002 -s 'path,user,oct(mode),size'
+  xdu-query -i /index/project --mtime older:2y -g 'dir(2)' -s 'dir(2),sum(size),max(mtime)'"
+)]
+pub struct XduQueryArgs {
+    /// Path to the Parquet index directory, or s3://BUCKET/PREFIX (dir(N) takes a local index)
+    #[arg(short, long, value_name = "DIR", env = "XDU_INDEX")]
+    pub index: Option<PathBuf>,
+
+    /// Restrict to one partition (a top-level directory, or a nested path like
+    /// projects/big), including the partitions nested below it
+    #[arg(short = 'u', long, value_name = "NAME")]
+    pub partition: Option<String>,
+
+    /// Only paths matching this glob (e.g. '*.bam'); see --regex
+    #[arg(short, long, value_name = "PATTERN")]
+    pub pattern: Option<String>,
+
+    /// Interpret --pattern as a regular expression instead of a glob
+    #[arg(long)]
+    pub regex: bool,
+
+    /// Size filter, e.g. gt:10G, 1G..10G, ..4K; repeatable
+    #[arg(long, value_name = "FILTER")]
+    pub size: Vec<String>,
+
+    /// Owner filter: names or uids, e.g. alice,bob or not:root; repeatable
+    #[arg(long, visible_alias = "owner", value_name = "FILTER")]
+    pub uid: Vec<String>,
+
+    /// Group filter: names or gids, e.g. 777 or not:0; repeatable
+    #[arg(long, visible_alias = "group", value_name = "FILTER")]
+    pub gid: Vec<String>,
+
+    /// Permission filter: 644 exactly, /002 any bit, &4000 all bits, not:SPEC; repeatable
+    #[arg(long, value_name = "FILTER")]
+    pub mode: Vec<String>,
+
+    /// Access time filter, e.g. older:1y, newer:30d, before:2024-01-01; repeatable
+    #[arg(long, value_name = "FILTER")]
+    pub atime: Vec<String>,
+
+    /// Modification time filter, e.g. older:2y or 2024-01-01..2024-07-01; repeatable
+    #[arg(long, value_name = "FILTER")]
+    pub mtime: Vec<String>,
+
+    /// Status change time filter; repeatable
+    #[arg(long, value_name = "FILTER")]
+    pub ctime: Vec<String>,
+
+    /// Extension filter, as the ext key classifies it: fastq.gz,bam or not:log; repeatable
+    #[arg(long, value_name = "FILTER")]
+    pub ext: Vec<String>,
+
+    /// Group by these keys, comma-separated, e.g. user,ext or 'dir(2)'
+    #[arg(short, long = "group-by", value_name = "KEYS")]
+    pub group_by: Option<String>,
+
+    /// Output columns, comma-separated: keys, columns and aggregates
+    /// [default: path; grouped: the keys, count(), sum(size)]
+    #[arg(short, long, value_name = "COLUMNS")]
+    pub select: Option<String>,
+
+    /// Keep groups whose aggregate passes a filter, e.g. 'sum(size) ge:1T'; repeatable
+    #[arg(long, value_name = "'EXPR FILTER'")]
+    pub having: Vec<String>,
+
+    /// Sort keys, comma-separated; a leading - sorts descending, e.g. -sum(size)
+    /// [default: grouped, the first size aggregate descending; else path]
+    #[arg(long, value_name = "KEYS", allow_hyphen_values = true)]
+    pub sort: Option<String>,
+
+    /// Print at most N rows (groups, when grouped)
+    #[arg(short, long, value_name = "N")]
+    pub limit: Option<usize>,
+
+    /// Add a last row aggregating every group (needs --group-by)
+    #[arg(long)]
+    pub total: bool,
+
+    /// median and p() by a t-digest estimate, in fixed memory, instead of exactly
+    #[arg(long)]
+    pub approx: bool,
+
+    /// Output format
+    #[arg(short, long, value_enum, default_value = "table")]
+    pub format: QueryFormat,
+}
+
+/// How `xdu-query` prints its rows.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryFormat {
+    /// Aligned columns with human-readable sizes and times
+    Table,
+    /// A header row, then raw values: bytes, epoch seconds, fractions
+    Csv,
+    /// As csv, tab-separated, with tab, newline and backslash escaped
+    Tsv,
+    /// One JSON array of objects with raw values
+    Json,
+}

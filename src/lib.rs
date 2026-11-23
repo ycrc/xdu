@@ -6,6 +6,7 @@ pub mod crawl;
 pub mod diff;
 pub mod engine;
 pub mod layout;
+pub mod query;
 pub mod relocate;
 pub mod report;
 pub mod s3;

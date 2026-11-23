@@ -568,6 +568,31 @@ for the whole tree. Every `xdu-find` scope applies (`-u`, `-p`, sizes, `--owner`
 Over an index built with `--mirror-permissions`, an ordinary user's reports cover the partitions
 they can read, and root's cover the whole tree.
 
+### Ad-hoc Queries with xdu-query
+
+`xdu-query` filters on any column, groups by keys and aggregates, as an SQL `SELECT ... GROUP BY`
+would, without exposing SQL:
+
+```bash
+# Usage per owner in group 777, of files over 10 GiB
+xdu-query -i /var/lib/xdu/project --gid 777 --size gt:10G -g uid -s 'uid,sum(size)'
+# Owners of 1 TiB or more untouched for two years
+xdu-query -i /var/lib/xdu/project --mtime older:2y -g user --having 'sum(size) ge:1T'
+# Size distribution per extension
+xdu-query -i /var/lib/xdu/project -g ext -s 'ext,count(),sum(size),median(size),p(size,90)' -l 20
+# Bytes per directory two levels down, with each one's share and a total row
+xdu-query -i /var/lib/xdu/project -g 'dir(2)' -s 'dir(2),sum(size),share(size)' -l 50 --total
+```
+
+A filter is `OP:VALUE` (`eq ne gt ge lt le`), a range `A..B`, or a comma list, and `not:` negates
+it. Times take `older:2y`, `newer:30d`, `before:2024-01-01` or `after:...` instead of `gt`/`lt`,
+which read both ways on a time. Keys include `user`, `group`, `ext`, `dir(N)`, `partition`,
+`year(mtime)`, `age(mtime,30,365)` and `sizeclass`; aggregates are `count() sum min max mean
+median p(X,Q) stddev distinct share`. Without `-g` or an aggregate it lists files, as `xdu-find`
+does. A query that never names `path` reads only integer columns, so grouping 949M files by owner
+took 9-19 s in `xdu-report`'s measurements; exact `median` holds every value of a group (`--approx`
+estimates it in fixed memory). See `xdu-query(1)`.
+
 ### Comparing Indexes with xdu-diff
 
 The `xdu-diff` command compares two local indexes of the same tree taken at different times—for

@@ -89,6 +89,10 @@ name = "xdu-report"
 path = "src/bin/xdu-report.rs"
 
 [[bin]]
+name = "xdu-query"
+path = "src/bin/xdu-query.rs"
+
+[[bin]]
 name = "gen-completions"
 path = "src/bin/gen-completions.rs"
 
