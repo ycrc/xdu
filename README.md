@@ -593,6 +593,14 @@ does. A query that never names `path` reads only integer columns, so grouping 94
 took 9-19 s in `xdu-report`'s measurements; exact `median` holds every value of a group (`--approx`
 estimates it in fixed memory). See `xdu-query(1)`.
 
+Every reader holds DuckDB to 80% of the smaller of physical memory and the process's cgroup limit,
+read up the cgroup hierarchy, so inside a Slurm job a large grouping or an exact `median` spills to
+disk instead of being killed at the job's limit. `XDU_MEMORY_LIMIT=16G` sets the limit and
+`XDU_THREADS` the thread count, which otherwise follows the CPUs the job may use. Spills go to
+`xdu-PID.tmp` under `XDU_TEMP_DIR`, else `$TMPDIR`, else `/tmp`, never the current directory, which
+on a cluster is often project space under quota. Not every query can spill: grouping 16M distinct
+paths needed about 600 MiB of memory however much disk it was given.
+
 ### Comparing Indexes with xdu-diff
 
 The `xdu-diff` command compares two local indexes of the same tree taken at different times—for

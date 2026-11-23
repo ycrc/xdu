@@ -345,7 +345,10 @@ src/
   engine.rs      # the ONLY place a DuckDB connection is opened: open_connection() turns extension
                  # autoinstall + autoload off; PINNED_EXTENSIONS (the shipped set), extension_dir()
                  # (XDU_EXTENSION_DIR, else <canonical exe>/../../lib/xdu/extensions) and
-                 # load_extension() (load by absolute path, or fail naming it; never download)
+                 # load_extension() (load by absolute path, or fail naming it; never download);
+                 # the memory limit (XDU_MEMORY_LIMIT, else 80% of the least cgroup limit up the
+                 # hierarchy), XDU_THREADS, and the spill directory (XDU_TEMP_DIR, else $TMPDIR,
+                 # else /tmp; never DuckDB's default of .tmp in the working directory)
   s3.rs          # IndexLocator (classified on the OsStr), the ONE credential resolver (S3Settings)
                  # both directions use, and S3Sink: the crawler's S3 destination (object_store on
                  # ring, PUT/LIST/DELETE, partition-name refusal)

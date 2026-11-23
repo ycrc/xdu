@@ -357,6 +357,21 @@ a final name. Find leftovers with
 *XDU_INDEX*
 	Default index directory if *-i* is not specified.
 
+*XDU_MEMORY_LIMIT*
+	The memory DuckDB may hold before it spills to disk, as a size such as
+	16G. Unset, it is 80% of the smaller of physical memory and the lowest
+	memory limit on the process's cgroup or its ancestors, such as a Slurm
+	job's.
+
+*XDU_TEMP_DIR*
+	The directory DuckDB spills into past that limit, in place of *TMPDIR*,
+	else /tmp. Each process spills into its own xdu-PID.tmp below it, made at
+	the first spill and removed when the query ends.
+
+*XDU_THREADS*
+	The number of DuckDB worker threads. Unset, one for each CPU the process
+	may run on.
+
 *XDU_JOBS*
 	Default number of parallel threads if *-j* is not specified.
 

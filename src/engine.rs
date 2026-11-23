@@ -12,7 +12,7 @@
 //! can open one that skips the refusal.
 
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -34,14 +34,160 @@ pub const EXTENSION_DIR_ENV: &str = "XDU_EXTENSION_DIR";
 /// Where the extensions sit relative to the installation prefix, the directory above `bin/`.
 pub const EXTENSION_SUBDIR: &str = "lib/xdu/extensions";
 
+/// Environment variable capping the memory DuckDB holds before it spills to disk, as a size
+/// (`16G`).
+pub const MEMORY_LIMIT_ENV: &str = "XDU_MEMORY_LIMIT";
+
+/// Environment variable setting DuckDB's worker thread count.
+pub const THREADS_ENV: &str = "XDU_THREADS";
+
+/// Environment variable naming the directory DuckDB spills into, in place of `$TMPDIR`, else
+/// `/tmp`.
+pub const TEMP_DIR_ENV: &str = "XDU_TEMP_DIR";
+
+/// The share of the memory available that DuckDB may hold, in percent: DuckDB's own default
+/// over physical memory, kept so that its allocator and the process's own buffers, which its
+/// limit does not count, still fit under the cgroup's.
+const MEMORY_SHARE_PERCENT: u64 = 80;
+
+/// A cgroup v1 limit at or above this reads as none: v1 reports "unlimited" as a page-rounded
+/// `i64::MAX`, not a word.
+const CGROUP_UNLIMITED: u64 = 1 << 60;
+
 /// Open an in-memory DuckDB connection with autoinstall and autoload off.
 ///
 /// `enable_autoload_extension(false)` sets both `autoinstall_known_extensions` and
 /// `autoload_known_extensions`, and the setting applies at open, before any query can run.
+///
+/// The memory limit is `XDU_MEMORY_LIMIT`, else 80% of the smaller of physical memory and the
+/// process's cgroup limit. DuckDB's default counts physical memory only, so under a Slurm job's
+/// cgroup it would plan for the whole node and be killed where it should have spilled.
+/// `XDU_THREADS` sets the thread count; DuckDB's default already follows the CPU affinity.
+///
+/// An in-memory database spills into `.tmp` below the working directory, which on a cluster is
+/// often project space under quota, or a directory the user cannot write, where a query that
+/// needs to spill fails. Spills go instead to `xdu-<pid>.tmp` under `XDU_TEMP_DIR`, else
+/// `$TMPDIR`, else `/tmp`: one directory per process, which DuckDB creates at its first spill
+/// and removes when the connection closes.
 #[allow(clippy::disallowed_methods)]
-pub fn open_connection() -> duckdb::Result<Connection> {
-    let config = Config::default().enable_autoload_extension(false)?;
-    Connection::open_in_memory_with_flags(config)
+pub fn open_connection() -> Result<Connection> {
+    let mut config = Config::default().enable_autoload_extension(false)?;
+    if let Some(bytes) = memory_limit()? {
+        config = config.max_memory(&format!("{}KiB", (bytes / 1024).max(1)))?;
+    }
+    if let Some(threads) = threads()? {
+        config = config.threads(threads)?;
+    }
+    config = config.with("temp_directory", spill_dir()?)?;
+    Ok(Connection::open_in_memory_with_flags(config)?)
+}
+
+/// The directory DuckDB spills into, `xdu-<pid>.tmp` under the base `spill_base` picks. The
+/// path reaches DuckDB as a configuration value, not as SQL text, and one that is not UTF-8 is
+/// an error naming its variable rather than a fall back to another directory.
+fn spill_dir() -> Result<String> {
+    let (name, base) = spill_base(setting_os(TEMP_DIR_ENV), setting_os("TMPDIR"));
+    let dir = Path::new(&base).join(format!("xdu-{}.tmp", std::process::id()));
+    dir.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow!("{name}={} is not valid UTF-8", base.to_string_lossy()))
+}
+
+/// `setting` for a path, which need not be UTF-8.
+fn setting_os(name: &str) -> Option<OsString> {
+    env::var_os(name).filter(|v| !v.is_empty())
+}
+
+/// The base directory for spills and the variable that named it.
+fn spill_base(xdu_temp: Option<OsString>, tmpdir: Option<OsString>) -> (&'static str, OsString) {
+    match (xdu_temp, tmpdir) {
+        (Some(dir), _) => (TEMP_DIR_ENV, dir),
+        (None, Some(dir)) => ("TMPDIR", dir),
+        (None, None) => ("the default", "/tmp".into()),
+    }
+}
+
+/// A setting counts only when it is set and non-empty, as for `XDU_EXTENSION_DIR`.
+fn setting(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// The memory limit to give DuckDB, or `None` to keep its default.
+fn memory_limit() -> Result<Option<u64>> {
+    if let Some(value) = setting(MEMORY_LIMIT_ENV) {
+        return match crate::parse_size(&value) {
+            Ok(n) if n > 0 => Ok(Some(n as u64)),
+            _ => bail!("{MEMORY_LIMIT_ENV}={value} is not a size, such as 16G"),
+        };
+    }
+    let cgroup = fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|text| cgroup_memory_limit(&text, Path::new("/sys/fs/cgroup")));
+    let physical = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| meminfo_total(&text));
+    Ok(match (cgroup, physical) {
+        (Some(c), Some(p)) if c >= p => None,
+        (Some(c), _) => Some(c / 100 * MEMORY_SHARE_PERCENT),
+        (None, _) => None,
+    })
+}
+
+fn threads() -> Result<Option<i64>> {
+    let Some(value) = setting(THREADS_ENV) else {
+        return Ok(None);
+    };
+    match value.trim().parse::<i64>() {
+        Ok(n) if n > 0 => Ok(Some(n)),
+        _ => bail!("{THREADS_ENV}={value} is not a positive number of threads"),
+    }
+}
+
+/// `MemTotal` from `/proc/meminfo`, in bytes.
+fn meminfo_total(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// The smallest memory limit on the process's cgroup and every ancestor, from the text of
+/// `/proc/self/cgroup` and the cgroup mount `root`.
+///
+/// Every ancestor counts because the limit need not sit on the leaf: under Slurm with cgroup
+/// v1 the job's step carries `memory.limit_in_bytes` and its `task_0` reports unlimited, which
+/// is what DuckDB reads. v1 reads `memory.limit_in_bytes` below `root/memory`; v2 reads
+/// `memory.max` below `root`, where `max` is no limit. A host with both takes the smaller.
+fn cgroup_memory_limit(proc_cgroup: &str, root: &Path) -> Option<u64> {
+    let mut least: Option<u64> = None;
+    for line in proc_cgroup.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (base, file) = if id == "0" && controllers.is_empty() {
+            (root.to_path_buf(), "memory.max")
+        } else if controllers.split(',').any(|c| c == "memory") {
+            (root.join("memory"), "memory.limit_in_bytes")
+        } else {
+            continue;
+        };
+        let mut dir = base.join(path.trim_start_matches('/'));
+        loop {
+            let limit = fs::read_to_string(dir.join(file))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&n| n < CGROUP_UNLIMITED);
+            if let Some(n) = limit {
+                least = Some(least.map_or(n, |l| l.min(n)));
+            }
+            if dir == base || !dir.pop() || !dir.starts_with(&base) {
+                break;
+            }
+        }
+    }
+    least
 }
 
 /// An override counts only when it is set and non-empty: `XDU_EXTENSION_DIR=` in a wrapper
@@ -371,5 +517,90 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains(EXTENSION_DIR_ENV), "unexpected error: {err}");
+    }
+
+    fn write_limit(root: &Path, rel: &str, file: &str, value: &str) {
+        let dir = root.join(rel);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(file), value).unwrap();
+    }
+
+    #[test]
+    fn a_v1_limit_on_an_ancestor_binds_a_leaf_that_reports_unlimited() {
+        let root = TempDir::new().unwrap();
+        let file = "memory.limit_in_bytes";
+        write_limit(root.path(), "memory", file, "9223372036854771712\n");
+        write_limit(root.path(), "memory/slurm/job_1", file, "21474836480\n");
+        write_limit(
+            root.path(),
+            "memory/slurm/job_1/step",
+            file,
+            "34359738368\n",
+        );
+        write_limit(
+            root.path(),
+            "memory/slurm/job_1/step/task_0",
+            file,
+            "9223372036854771712\n",
+        );
+        let text = "12:blkio:/system.slice\n11:memory:/slurm/job_1/step/task_0\n7:cpuset:/x\n";
+        assert_eq!(cgroup_memory_limit(text, root.path()), Some(21474836480));
+    }
+
+    #[test]
+    fn a_v2_max_is_no_limit_and_a_number_above_it_binds() {
+        let root = TempDir::new().unwrap();
+        write_limit(root.path(), "user.slice", "memory.max", "8589934592\n");
+        write_limit(root.path(), "user.slice/job", "memory.max", "max\n");
+        assert_eq!(
+            cgroup_memory_limit("0::/user.slice/job\n", root.path()),
+            Some(8589934592)
+        );
+        write_limit(root.path(), "user.slice", "memory.max", "max\n");
+        assert_eq!(
+            cgroup_memory_limit("0::/user.slice/job\n", root.path()),
+            None
+        );
+    }
+
+    #[test]
+    fn no_memory_controller_means_no_limit() {
+        let root = TempDir::new().unwrap();
+        assert_eq!(cgroup_memory_limit("", root.path()), None);
+        assert_eq!(cgroup_memory_limit("4:cpu:/a\n", root.path()), None);
+        assert_eq!(
+            cgroup_memory_limit("11:memory:/missing\n", root.path()),
+            None
+        );
+    }
+
+    #[test]
+    fn meminfo_total_is_bytes() {
+        let text = "MemTotal:       792279444 kB\nMemFree:  1 kB\n";
+        assert_eq!(meminfo_total(text), Some(792279444 * 1024));
+    }
+
+    #[test]
+    fn spills_go_to_xdu_temp_dir_then_tmpdir_then_tmp() {
+        let both = spill_base(Some("/scratch".into()), Some("/var/tmp".into()));
+        assert_eq!(both, (TEMP_DIR_ENV, OsString::from("/scratch")));
+        assert_eq!(spill_base(None, Some("/var/tmp".into())).1, "/var/tmp");
+        assert_eq!(
+            spill_base(None, None),
+            ("the default", OsString::from("/tmp"))
+        );
+    }
+
+    #[test]
+    fn a_connection_spills_outside_the_working_directory() {
+        let conn = open_connection().unwrap();
+        let dir: String = conn
+            .query_row("SELECT current_setting('temp_directory')", [], |r| r.get(0))
+            .unwrap();
+        assert!(dir.starts_with('/'), "relative spill directory: {dir}");
+        assert!(
+            dir.ends_with(&format!("xdu-{}.tmp", std::process::id())),
+            "unexpected spill directory: {dir}"
+        );
     }
 }

@@ -239,6 +239,21 @@ the variables below. No such refusal repeats the locator.
 *XDU_INDEX*
 	Default index if *-i* is not specified: a directory or an s3:// locator.
 
+*XDU_MEMORY_LIMIT*
+	The memory DuckDB may hold before it spills to disk, as a size such as
+	16G. Unset, it is 80% of the smaller of physical memory and the lowest
+	memory limit on the process's cgroup or its ancestors, such as a Slurm
+	job's.
+
+*XDU_TEMP_DIR*
+	The directory DuckDB spills into past that limit, in place of *TMPDIR*,
+	else /tmp. Each process spills into its own xdu-PID.tmp below it, made at
+	the first spill and removed when the query ends.
+
+*XDU_THREADS*
+	The number of DuckDB worker threads. Unset, one for each CPU the process
+	may run on.
+
 *XDU_EXTENSION_DIR*
 	Directory holding the DuckDB extensions an S3 index needs, in place of
 	lib/xdu/extensions under the installation prefix. A *cargo install* build
