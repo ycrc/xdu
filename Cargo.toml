@@ -93,6 +93,10 @@ name = "xdu-query"
 path = "src/bin/xdu-query.rs"
 
 [[bin]]
+name = "xdu-inspect"
+path = "src/bin/xdu-inspect.rs"
+
+[[bin]]
 name = "gen-completions"
 path = "src/bin/gen-completions.rs"
 

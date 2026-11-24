@@ -370,4 +370,4 @@ removed rather than kept.
 # SEE ALSO
 
 *xdu-find*(1), *xdu-view*(1), *xdu-rm*(1), *xdu-cp*(1), *xdu-mv*(1), *xdu-du*(1),
-*xdu-diff*(1)
+*xdu-diff*(1), *xdu-report*(1), *xdu-query*(1), *xdu-inspect*(1)

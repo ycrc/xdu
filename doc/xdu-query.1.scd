@@ -259,4 +259,4 @@ share of the whole:
 
 # SEE ALSO
 
-*xdu*(1), *xdu-find*(1), *xdu-report*(1), *xdu-du*(1), *xdu-view*(1)
+*xdu*(1), *xdu-find*(1), *xdu-report*(1), *xdu-inspect*(1), *xdu-du*(1), *xdu-view*(1)

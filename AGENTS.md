@@ -30,7 +30,7 @@ statement, `src/diff.rs`, and `src/select.rs`. `find_tests`, `rm_tests` and `vie
 for the three tools (and the S3 wire tier for `xdu-find` and `xdu-view` over `s3://`),
 `cp_tests`/`mv_tests` for the engine.
 
-Eleven binaries (`Cargo.toml [[bin]]`), ten user-facing plus one build helper:
+Twelve binaries (`Cargo.toml [[bin]]`), eleven user-facing plus one build helper:
 
 | Binary | Role |
 |--------|------|
@@ -44,6 +44,7 @@ Eleven binaries (`Cargo.toml [[bin]]`), ten user-facing plus one build helper:
 | **`xdu-diff`** | Compares two local indexes of one tree (e.g. two snapshots) by path relative to each crawl root. |
 | **`xdu-report`** | Usage summaries over an index: by extension, by user/group, by age bucket, and the highest cold directories. |
 | **`xdu-query`** | Ad-hoc queries: a filter on every column, grouping, and aggregates (`count sum min max mean median p stddev distinct share`), from a fixed expression grammar. |
+| **`xdu-inspect`** | Describes an index from its marker, manifest and Parquet footers: root, status, counts, crawl settings, partition freshness, size on disk; `--scan` reads the rows. |
 | **`gen-completions`** | Dev helper — emits bash+zsh completions from the `src/cli.rs` clap structs. |
 
 The index schema is deliberately minimal: `path` (UTF-8), `size` (INT64 bytes), `uid`,
@@ -359,6 +360,8 @@ src/
                  # list_partitions, partition_key_sql/top_level_key_sql
   query.rs       # xdu-query: expression grammar, filter values, Plan (validated before the
                  # index opens), the one generated statement, and the streaming row writer
+  inspect.rs     # xdu-inspect: chunks with footer row counts (read_blob + parquet_file_metadata,
+                 # glob bound), per-partition sums, marker Status, the optional row scan, rendering
   report.rs      # xdu-report's four statements (extension, owner, age bucket, cold directories)
                  # and Table, which renders one report as text, CSV or JSON
   diff.rs        # index comparison SQL shared by xdu-diff and xdu-view --compare: DiffSide,
@@ -374,6 +377,7 @@ src/
   bin/xdu-diff.rs   # compare two local indexes
   bin/xdu-report.rs # usage reports: thin, calls report.rs
   bin/xdu-query.rs  # ad-hoc queries: thin, calls query.rs
+  bin/xdu-inspect.rs # index description: thin, calls inspect.rs; exit status is the verdict
   bin/gen-completions.rs   # emits share/ completions from cli.rs
 tests/           # crawl_tests.rs, rm_tests.rs, cp_tests.rs, mv_tests.rs, offline_tests.rs
                  # (integration); common/ = shared helpers
@@ -577,6 +581,9 @@ pinned `httpfs`, with the glob a bound parameter (`lib::parquet_source`); `xdu-r
   [-g/--group-by KEYS] [-s/--select COLUMNS] [--having 'EXPR FILTER']... [--sort KEYS] [-l/--limit N]
   [--total] [--approx] [-f/--format table|csv|tsv|json]` — usage errors exit 2 before the index is
   read; `dir(N)` takes a local index. Its `-s` is `--select`, unlike `xdu-du`'s `-s`.
+- `xdu-inspect -i/--index DIR|s3://BUCKET/PREFIX (env XDU_INDEX) [--partitions] [--scan]
+  [-f/--format table|json]` — no marker gate: it reports on the indexes the readers refuse, and
+  exits 0 complete, 1 refused or incomplete, 2 not inspectable.
 - An `s3://` locator (lowercase scheme only) takes its credentials, region and endpoint from the
   `AWS_*` variables and the shared credentials and config files, through `s3::S3Settings::resolve`,
   the one resolver both directions use. The readers need the pinned `httpfs` from

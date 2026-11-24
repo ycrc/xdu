@@ -5,6 +5,7 @@ pub mod cli;
 pub mod crawl;
 pub mod diff;
 pub mod engine;
+pub mod inspect;
 pub mod layout;
 pub mod query;
 pub mod relocate;
@@ -125,7 +126,7 @@ pub enum MarkerRead {
 /// Read the completion marker without trusting what is at its path. Both the
 /// completeness warning and the version gate go through here, so the non-blocking and
 /// size-cap protections stay single-sourced.
-fn read_completion_marker(index: &Path) -> MarkerRead {
+pub fn read_completion_marker(index: &Path) -> MarkerRead {
     let marker = index.join(COMPLETION_MARKER);
 
     // One `stat`, not two: `Path::exists()` *is* `metadata().is_ok()`, so an absent marker

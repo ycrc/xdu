@@ -601,6 +601,24 @@ disk instead of being killed at the job's limit. `XDU_MEMORY_LIMIT=16G` sets the
 on a cluster is often project space under quota. Not every query can spill: grouping 16M distinct
 paths needed about 600 MiB of memory however much disk it was given.
 
+### Inspecting an Index with xdu-inspect
+
+`xdu-inspect` says what an index is and whether the other tools will read it: the crawl root, when
+and by which xdu it was indexed, the file count, what the crawl skipped, the settings it ran with,
+how fresh each partition is, and its size on disk. It reads the completion marker, the manifest and
+the Parquet footers, never the rows, so it answers in about a second for any index:
+
+```bash
+xdu-inspect -i /var/lib/xdu/project
+xdu-inspect -i /var/lib/xdu/project --partitions      # one row per partition, with its write time
+xdu-inspect -i /var/lib/xdu/project --scan -f json    # also read the rows: bytes, owners, mtimes
+```
+
+The file count comes from the chunks; the marker's counts describe the last run only, since a
+`--partition` run rewrites them, and a note says when the two differ. It exits 0 for a complete
+index, 1 for one the readers refuse or warn is incomplete, and 2 when it cannot inspect it, so a job
+can check an index before it uses one. See `xdu-inspect(1)`.
+
 ### Comparing Indexes with xdu-diff
 
 The `xdu-diff` command compares two local indexes of the same tree taken at different times—for

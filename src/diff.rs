@@ -55,11 +55,16 @@ pub fn discover_index_root(
     );
     let (lo, hi): (Option<String>, Option<String>) =
         conn.query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    let (lo, hi) = match (lo, hi) {
-        (Some(lo), Some(hi)) => (lo, hi),
+    match (lo, hi) {
+        (Some(lo), Some(hi)) => Ok(root_from_paths(&lo, &hi, partitions)),
         _ => anyhow::bail!("Index is empty: {}", index.display()),
-    };
+    }
+}
 
+/// The crawl root implied by the least and greatest path of an index and its partition keys:
+/// the longest common directory of the two, trimmed back above the partition when the index
+/// holds a single top-level partition and no `__root__` files.
+pub fn root_from_paths(lo: &str, hi: &str, partitions: &[String]) -> String {
     let common: String = lo
         .chars()
         .zip(hi.chars())
@@ -82,7 +87,7 @@ pub fn discover_index_root(
             root = probe[..pos].to_string();
         }
     }
-    Ok(root)
+    root
 }
 
 /// One side of a comparison: an index directory and its crawl root.

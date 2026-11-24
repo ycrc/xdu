@@ -13,6 +13,7 @@ two disagree.
                              _xdu.json      (layout)     ──▶ xdu-du     totals per directory
                                                          ──▶ xdu-report usage by type/owner/age
                                                          ──▶ xdu-query  filter, group, aggregate
+                                                         ──▶ xdu-inspect root, freshness, size
                              .xdu-complete  (attests)    ──▶ xdu-view   interactive browser
                              alice/000000.parquet        ──▶ xdu-diff   two indexes compared
                              projects/000000.parquet     ──▶ xdu-rm     unlink selected files
@@ -153,6 +154,7 @@ User values reach SQL only through `sql_quote` or bound parameters (`AGENTS.md`,
 | `xdu-diff` | Compares two indexes of one tree, per partition, by path relative to each crawl root | local |
 | `xdu-report` | Usage by extension, by user/group, by age bucket, and the highest directories whose every file is older than a cutoff | local, S3 (`cold` local) |
 | `xdu-query` | Filters on every column, groups by keys and aggregates, from a fixed expression grammar; lists files when nothing is grouped | local, S3 (`dir(N)` local) |
+| `xdu-inspect` | Describes an index without reading its rows: root, completion status, marker counts beside the footers' row counts, crawl settings, per-partition write times and size on disk; `--scan` adds a pass over the rows. Exits 1 for an index the readers refuse or warn on. |
 | `xdu-rm` | Selects files, confirms, then unlinks them on a rayon pool; `--safe` re-stats first | local |
 | `xdu-cp` | Selects files and copies each to `--into`/(path relative to `--root`), never replacing | local |
 | `xdu-mv` | As `xdu-cp`, but moves; across filesystems copies, verifies, then unlinks the source | local |
@@ -192,6 +194,7 @@ tested without a terminal or a filesystem walk lives in the library.
 | `view_query.rs` | Every query `xdu-view` runs: partition list, files under `__root__`, directory listings for list and tree modes, and `Compare`, the per-partition comparison relations behind `--compare`. Each statement is built by a pure function so tests can check its text. |
 | `report.rs` | `xdu-report`'s statements: usage by extension (with compound and hash-like suffix rules), by owner, by age bucket, and cold directories (files folded per directory and owner, rolled up to ancestors, a cold directory listed only under a warm parent); `Table` renders any of them as text, CSV or JSON. |
 | `query.rs` | `xdu-query`: the expression grammar (columns, derived keys, aggregates), the filter-value parser (comparisons, ranges, lists, `not:`, time words, UTC dates), the `Plan` that validates a query before the index is opened, the one generated statement (a `GROUPING SETS` total row and a windowed share when asked), and a streaming writer. No argument text reaches the SQL as written. |
+| `inspect.rs` | `xdu-inspect`: chunk listing with footer row counts (`read_blob` and `parquet_file_metadata`, glob bound), per-partition sums, the marker's status in the readers' terms, the optional row scan, and the text and JSON renderings. |
 | `diff.rs` | Index comparison shared by `xdu-diff` and `xdu-view --compare`: crawl-root discovery, the choice of comparison units, and the per-unit join SQL with its status labels. |
 | `select.rs` | Selection for `xdu-cp`/`xdu-mv`: S3 refusal, marker gates, glob and partition-name checks, the one bound path-ordered statement, and `holds_live`, the `--safe` re-check. |
 | `relocate.rs` | Action for `xdu-cp`/`xdu-mv`: the `--root`/`--into` mapping, whole-set refusals before any write, the confirmation prompt, the ordered executor on a local pool, per-file outcomes and the summary. Entry points `run_cp` and `run_mv`. |
@@ -208,6 +211,7 @@ tested without a terminal or a filesystem walk lives in the library.
 | `xdu-diff` | `src/bin/xdu-diff.rs` | Runs `diff.rs` over every unit and prints the per-partition summary or per-file rows; exits 0, 1 or 2 like `diff`. |
 | `xdu-report` | `src/bin/xdu-report.rs` | Opens the index, builds the scope and filters, and prints one `report.rs` table. |
 | `xdu-query` | `src/bin/xdu-query.rs` | Parses the plan (usage errors exit 2 before the index opens), opens the index, finds the crawl root for `dir(N)`, and streams the rows. |
+| `xdu-inspect` | `src/bin/xdu-inspect.rs` | Reads the marker and manifest itself rather than through `open_index`, whose gates refuse the indexes it reports on; lists unreadable partitions; maps the status to the exit code. |
 | `xdu-rm` | `src/bin/xdu-rm.rs` | Selection, confirmation, parallel unlink, `--safe` re-stat. |
 | `xdu-cp`, `xdu-mv` | `src/bin/xdu-cp.rs`, `xdu-mv.rs` | Parse arguments and call `relocate::run_cp` / `run_mv`. |
 | `gen-completions` | `src/bin/gen-completions.rs` | Build helper: writes bash and zsh completions from `cli.rs`. Not installed. |

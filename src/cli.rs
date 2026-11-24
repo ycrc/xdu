@@ -917,3 +917,47 @@ pub enum QueryFormat {
     /// One JSON array of objects with raw values
     Json,
 }
+
+/// Arguments for `xdu-inspect` — what an index is, how complete, and how fresh.
+#[derive(Parser, Debug)]
+#[command(
+    name = "xdu-inspect",
+    version,
+    about = "Describe an index: its root, completeness, crawl settings, partitions and size",
+    after_help = "Everything but --scan comes from the completion marker, the manifest and the \
+                  Parquet footers, so it reads no file rows. Exit status: 0 for a complete \
+                  index the readers accept, 1 for one they refuse or warn is incomplete, 2 when \
+                  the index cannot be inspected.
+
+Examples:
+  xdu-inspect -i /index/project
+  xdu-inspect -i /index/project --partitions
+  xdu-inspect -i /index/project --scan -f json"
+)]
+pub struct XduInspectArgs {
+    /// Path to the Parquet index directory, or s3://BUCKET/PREFIX
+    #[arg(short, long, value_name = "DIR", env = "XDU_INDEX")]
+    pub index: Option<PathBuf>,
+
+    /// Add one row per partition: files, chunks, index size and when it was written
+    #[arg(long)]
+    pub partitions: bool,
+
+    /// Also read the rows: total bytes, owners and groups, the modification time range, and
+    /// the crawl root when no manifest records it
+    #[arg(long)]
+    pub scan: bool,
+
+    /// Output format
+    #[arg(short, long, value_enum, default_value = "table")]
+    pub format: InspectFormat,
+}
+
+/// How `xdu-inspect` prints.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InspectFormat {
+    /// Labelled lines with human-readable sizes and times
+    Table,
+    /// One JSON object with raw values
+    Json,
+}

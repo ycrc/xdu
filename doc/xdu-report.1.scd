@@ -158,4 +158,4 @@ Directories nothing has modified in two years, three levels deep:
 
 # SEE ALSO
 
-*xdu*(1), *xdu-find*(1), *xdu-du*(1), *xdu-view*(1)
+*xdu*(1), *xdu-find*(1), *xdu-query*(1), *xdu-inspect*(1), *xdu-du*(1), *xdu-view*(1)
