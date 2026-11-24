@@ -12,9 +12,13 @@
 //! never refuses: the verdict is its exit status.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use duckdb::{Connection, params_from_iter};
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::layout::Manifest;
@@ -48,7 +52,62 @@ fn glob(index: &IndexLocator) -> String {
     }
 }
 
-/// Every chunk DuckDB can list, with its footer's row count, size and modification time.
+/// Footer reads in flight at once for a local index. Each read is one stat and one short read
+/// at the file's end, and on network storage its cost is the round trip, not the CPU: read one
+/// after another, the 7,606 chunks of a 755M-file index on VAST took 10 s warm and 21 s cold
+/// for under 4 s of CPU; sixteen at a time, 0.4 s.
+const FOOTER_READERS: usize = 16;
+
+/// Every chunk of a local index's `partitions`, with its footer's row count, size and
+/// modification time, sorted by path.
+///
+/// The partitions come from `layout::readable_partitions`, so a directory this process cannot
+/// open is already left out, as DuckDB's glob leaves it out for every reader. Only files named
+/// `*.parquet` count, as for the glob, so a `.partial` from a running crawl is not read.
+pub fn local_chunks(index: &Path, partitions: &[String]) -> Result<Vec<Chunk>> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for key in partitions {
+        let dir = index.join(key);
+        for entry in
+            std::fs::read_dir(&dir).with_context(|| format!("Listing {}", dir.display()))?
+        {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "parquet") && path.is_file() {
+                files.push((key.clone(), path));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(FOOTER_READERS)
+        .build()?;
+    pool.install(|| {
+        files
+            .par_iter()
+            .map(|(key, path)| {
+                read_chunk(key, path).with_context(|| format!("Reading {}", path.display()))
+            })
+            .collect()
+    })
+}
+
+fn read_chunk(partition: &str, path: &Path) -> Result<Chunk> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    let rows = SerializedFileReader::new(file)?
+        .metadata()
+        .file_metadata()
+        .num_rows();
+    Ok(Chunk {
+        partition: partition.to_string(),
+        rows,
+        bytes: meta.len() as i64,
+        modified: meta.mtime(),
+    })
+}
+
+/// Every chunk DuckDB can list, with its footer's row count, size and modification time: the
+/// route for an S3 index, where DuckDB's `httpfs` is the transport.
 ///
 /// The glob is bound, for a local index as for an S3 one. `read_blob` reads no content
 /// unless the content column is selected, and `parquet_file_metadata` reads footers only.

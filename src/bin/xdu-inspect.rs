@@ -7,7 +7,9 @@ use clap::Parser;
 
 use xdu::cli::{InspectFormat, XduInspectArgs};
 use xdu::diff::root_from_paths;
-use xdu::inspect::{Inspection, MarkerFields, RootSource, Status, by_partition, chunks, scan};
+use xdu::inspect::{
+    Inspection, MarkerFields, RootSource, Status, by_partition, chunks, local_chunks, scan,
+};
 use xdu::layout::{Manifest, readable_partitions};
 use xdu::{IndexLocator, MarkerRead, engine, read_completion_marker, read_completion_marker_s3};
 
@@ -32,21 +34,16 @@ fn inspect(args: &XduInspectArgs) -> Result<bool> {
 
     // No marker gate: the readers refuse an unversioned index and warn on one without a
     // marker, and those are the indexes this tool exists to describe.
-    let (index, conn, marker, manifest, manifest_error, unreadable) =
+    let (index, conn, marker, manifest, manifest_error, unreadable, all) =
         match IndexLocator::parse(raw.as_os_str())? {
             IndexLocator::S3(locator) => {
                 let settings = xdu::s3::S3Settings::resolve(&xdu::s3::ProcessEnv)?;
                 let conn = engine::open_s3_connection(&settings)?;
                 let marker = read_completion_marker_s3(&conn, &locator)?;
+                let index = IndexLocator::S3(locator);
+                let found = chunks(&conn, &index)?;
                 // An S3 index is always flat and carries no manifest.
-                (
-                    IndexLocator::S3(locator),
-                    conn,
-                    marker,
-                    None,
-                    None,
-                    Vec::new(),
-                )
+                (index, conn, marker, None, None, Vec::new(), found)
             }
             IndexLocator::Local(_) => {
                 let path = raw.canonicalize().map_err(|e| {
@@ -60,7 +57,8 @@ fn inspect(args: &XduInspectArgs) -> Result<bool> {
                     Ok(m) => (m, None),
                     Err(e) => (None, Some(format!("{e:#}"))),
                 };
-                let unreadable = readable_partitions(&path, None)?.unreadable;
+                let readable = readable_partitions(&path, None)?;
+                let found = local_chunks(&path, &readable.partitions)?;
                 let conn = engine::open_connection()?;
                 (
                     IndexLocator::Local(path),
@@ -68,12 +66,12 @@ fn inspect(args: &XduInspectArgs) -> Result<bool> {
                     marker,
                     manifest,
                     manifest_error,
-                    unreadable,
+                    readable.unreadable,
+                    found,
                 )
             }
         };
 
-    let all = chunks(&conn, &index)?;
     let partitions = by_partition(&all);
     let mut root = manifest
         .as_ref()
