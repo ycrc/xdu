@@ -618,10 +618,29 @@ impl Compare {
              NULL::BIGINT AS size_old, NULL::VARCHAR AS status WHERE false)"
                 .to_string()
         } else {
-            format!("({})", parts.join(" UNION ALL "))
+            format!("({})", union_all(parts))
         };
         compare_relation(from)
     }
+}
+
+/// Branches per `UNION ALL` before the union nests.
+const UNION_FANOUT: usize = 64;
+
+/// One `UNION ALL` of `parts`, as a tree of at most `UNION_FANOUT` branches per level.
+///
+/// DuckDB parses a chain of `UNION ALL` one level deeper per branch and refuses past its
+/// `max_expression_depth` of 1000, which `/gpfs/gibbs/project`'s 1,322 top-level directories
+/// exceeded. Nesting groups keeps the depth near `UNION_FANOUT` times the level count, two
+/// levels for that tree, without raising a limit that guards the parser's stack.
+fn union_all(mut parts: Vec<String>) -> String {
+    while parts.len() > UNION_FANOUT {
+        parts = parts
+            .chunks(UNION_FANOUT)
+            .map(|group| format!("SELECT * FROM ({})", group.join(" UNION ALL ")))
+            .collect();
+    }
+    parts.join(" UNION ALL ")
 }
 
 fn compare_relation(from: String) -> Relation {
