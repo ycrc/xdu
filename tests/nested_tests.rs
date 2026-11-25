@@ -424,8 +424,7 @@ fn test_view_queries_fold_nested_partitions_and_compare() {
         &old.path().canonicalize().unwrap(),
     )
     .unwrap();
-    let rel = cmp.partitions_relation();
-    let parts = view_query::partitions_in(&conn, &rel, &[], SortMode::DeltaDesc).unwrap();
+    let parts = cmp.partitions(&conn, &[], SortMode::DeltaDesc).unwrap();
     assert_eq!(parts[0].name, "projects");
     assert_eq!(parts[0].size_delta(), 5);
     assert_eq!(parts[0].change_marker(), '~');
@@ -493,12 +492,12 @@ fn test_metadata_matches_files() {
     }
 }
 
-/// A comparison lists every top-level directory in one statement. `/gpfs/gibbs/project` has
-/// 1,322 of them, past DuckDB's parser depth of 1000 when each was one more `UNION ALL` link.
+/// A comparison lists every top-level directory. `/gpfs/gibbs/project` has 1,322 of them, past
+/// DuckDB's parser depth of 1000 when each was one more `UNION ALL` link of one statement.
 #[test]
 fn test_compare_lists_more_top_level_directories_than_the_parser_depth() {
     use xdu::SortMode;
-    use xdu::view_query::{self, Compare};
+    use xdu::view_query::Compare;
 
     const DIRS: usize = 1100;
     let tree = TempDir::new().unwrap();
@@ -524,8 +523,7 @@ fn test_compare_lists_more_top_level_directories_than_the_parser_depth() {
         &old.path().canonicalize().unwrap(),
     )
     .unwrap();
-    let rel = cmp.partitions_relation();
-    let parts = view_query::partitions_in(&conn, &rel, &[], SortMode::DeltaDesc).unwrap();
+    let parts = cmp.partitions(&conn, &[], SortMode::DeltaDesc).unwrap();
     assert_eq!(parts.len(), DIRS);
     assert_eq!(parts[0].name, "d0007");
     assert_eq!(parts[0].files_delta(), 1);

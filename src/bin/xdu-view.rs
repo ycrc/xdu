@@ -800,46 +800,23 @@ impl App {
         }
     }
 
-    /// Sort entries in-place according to the current SortMode.
-    fn sort_entries(entries: &mut [DirEntry], sort_mode: SortMode) {
-        use std::cmp::Reverse;
-        match sort_mode {
-            SortMode::Name => {
-                // Directories first, then alphabetical by name
-                entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-            }
-            SortMode::SizeDesc => entries.sort_by_key(|a| Reverse(a.total_size)),
-            SortMode::SizeAsc => entries.sort_by_key(|a| a.total_size),
-            SortMode::CountDesc => entries.sort_by_key(|a| Reverse(a.file_count)),
-            SortMode::CountAsc => entries.sort_by_key(|a| a.file_count),
-            SortMode::AgeDesc => entries.sort_by_key(|a| a.latest_atime), // oldest first
-            SortMode::AgeAsc => entries.sort_by_key(|a| Reverse(a.latest_atime)), // newest first
-            SortMode::MtimeDesc => entries.sort_by_key(|a| a.latest_mtime),
-            SortMode::MtimeAsc => entries.sort_by_key(|a| Reverse(a.latest_mtime)),
-            SortMode::CtimeDesc => entries.sort_by_key(|a| a.latest_ctime),
-            SortMode::CtimeAsc => entries.sort_by_key(|a| Reverse(a.latest_ctime)),
-            SortMode::UidAsc => entries.sort_by_key(|a| a.uid),
-            SortMode::GidAsc => entries.sort_by_key(|a| a.gid),
-            SortMode::ModeAsc => entries.sort_by_key(|a| a.mode),
-            SortMode::DeltaDesc => entries.sort_by_key(|a| Reverse(a.size_delta())),
-            SortMode::DeltaAsc => entries.sort_by_key(|a| a.size_delta()),
-        }
-    }
-
     /// Query the partition list (with __root__ files merged in as individual entries).
     fn query_partition_entries(&self) -> Result<Vec<DirEntry>> {
-        let rel = match self.compare {
-            Some(ref cmp) => cmp.partitions_relation(),
-            None => Relation::index_partitions(&self.index),
+        let mut entries = match self.compare {
+            Some(ref cmp) => cmp.partitions(&self.conn, &self.conditions(), self.sort_mode)?,
+            None => view_query::partitions_in(
+                &self.conn,
+                &Relation::index_partitions(&self.index),
+                &self.conditions(),
+                self.sort_mode,
+            )?,
         };
-        let mut entries =
-            view_query::partitions_in(&self.conn, &rel, &self.conditions(), self.sort_mode)?;
 
         // Merge individual files from the __root__ partition
         let root_files = self.query_root_files()?;
         if !root_files.is_empty() {
             entries.extend(root_files);
-            Self::sort_entries(&mut entries, self.sort_mode);
+            view_query::sort_entries(&mut entries, self.sort_mode);
         }
         Ok(entries)
     }

@@ -597,50 +597,67 @@ impl Compare {
         Ok(Some(compare_relation(name)))
     }
 
-    /// Every top-level directory's diff with a `partition` column. Directories already
-    /// materialized are read from their tables; the rest are joined in place.
-    pub fn partitions_relation(&self) -> Relation {
-        let tables = self.tables.borrow();
-        let parts: Vec<String> = self
-            .units
-            .iter()
-            .filter(|(name, _)| name.as_str() != ROOT_PARTITION)
-            .map(|(name, unit)| {
-                let source = match tables.get(name) {
-                    Some(table) => table.clone(),
-                    None => format!("({})", diff_as_index_sql(&self.old, &self.new, unit)),
-                };
-                format!("SELECT {} AS partition, * FROM {}", sql_quote(name), source)
-            })
-            .collect();
-        let from = if parts.is_empty() {
-            "(SELECT NULL::VARCHAR AS partition, NULL::BIGINT AS size, \
-             NULL::BIGINT AS size_old, NULL::VARCHAR AS status WHERE false)"
-                .to_string()
-        } else {
-            format!("({})", union_all(parts))
-        };
-        compare_relation(from)
+    /// Every top-level directory but `__root__` as one entry with its deltas, in `sort_mode`'s
+    /// order.
+    ///
+    /// One statement per directory. A single statement over every directory's diff held the
+    /// hash tables of all its joins at once, so the view needed memory for both whole indexes:
+    /// over /gpfs/gibbs/project's two 949M-file snapshots it failed at a 16 GiB limit, where
+    /// the largest directory alone, 22M files, fits. Directories already materialized are read
+    /// from their tables.
+    pub fn partitions(
+        &self,
+        conn: &Connection,
+        conditions: &[String],
+        sort_mode: SortMode,
+    ) -> Result<Vec<DirEntry>> {
+        let mut entries = Vec::new();
+        for (name, unit) in &self.units {
+            if name.as_str() == ROOT_PARTITION {
+                continue;
+            }
+            let source = match self.tables.borrow().get(name) {
+                Some(table) => table.clone(),
+                None => format!("({})", diff_as_index_sql(&self.old, &self.new, unit)),
+            };
+            let rel = compare_relation(format!(
+                "(SELECT {} AS partition, * FROM {source})",
+                sql_quote(name)
+            ));
+            entries.extend(
+                partitions_in(conn, &rel, conditions, sort_mode)
+                    .with_context(|| format!("Comparing partition '{name}'"))?,
+            );
+        }
+        sort_entries(&mut entries, sort_mode);
+        Ok(entries)
     }
 }
 
-/// Branches per `UNION ALL` before the union nests.
-const UNION_FANOUT: usize = 64;
-
-/// One `UNION ALL` of `parts`, as a tree of at most `UNION_FANOUT` branches per level.
-///
-/// DuckDB parses a chain of `UNION ALL` one level deeper per branch and refuses past its
-/// `max_expression_depth` of 1000, which `/gpfs/gibbs/project`'s 1,322 top-level directories
-/// exceeded. Nesting groups keeps the depth near `UNION_FANOUT` times the level count, two
-/// levels for that tree, without raising a limit that guards the parser's stack.
-fn union_all(mut parts: Vec<String>) -> String {
-    while parts.len() > UNION_FANOUT {
-        parts = parts
-            .chunks(UNION_FANOUT)
-            .map(|group| format!("SELECT * FROM ({})", group.join(" UNION ALL ")))
-            .collect();
+/// Sort entries in-place according to the current SortMode.
+pub fn sort_entries(entries: &mut [DirEntry], sort_mode: SortMode) {
+    use std::cmp::Reverse;
+    match sort_mode {
+        SortMode::Name => {
+            // Directories first, then alphabetical by name
+            entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        }
+        SortMode::SizeDesc => entries.sort_by_key(|a| Reverse(a.total_size)),
+        SortMode::SizeAsc => entries.sort_by_key(|a| a.total_size),
+        SortMode::CountDesc => entries.sort_by_key(|a| Reverse(a.file_count)),
+        SortMode::CountAsc => entries.sort_by_key(|a| a.file_count),
+        SortMode::AgeDesc => entries.sort_by_key(|a| a.latest_atime), // oldest first
+        SortMode::AgeAsc => entries.sort_by_key(|a| Reverse(a.latest_atime)), // newest first
+        SortMode::MtimeDesc => entries.sort_by_key(|a| a.latest_mtime),
+        SortMode::MtimeAsc => entries.sort_by_key(|a| Reverse(a.latest_mtime)),
+        SortMode::CtimeDesc => entries.sort_by_key(|a| a.latest_ctime),
+        SortMode::CtimeAsc => entries.sort_by_key(|a| Reverse(a.latest_ctime)),
+        SortMode::UidAsc => entries.sort_by_key(|a| a.uid),
+        SortMode::GidAsc => entries.sort_by_key(|a| a.gid),
+        SortMode::ModeAsc => entries.sort_by_key(|a| a.mode),
+        SortMode::DeltaDesc => entries.sort_by_key(|a| Reverse(a.size_delta())),
+        SortMode::DeltaAsc => entries.sort_by_key(|a| a.size_delta()),
     }
-    parts.join(" UNION ALL ")
 }
 
 fn compare_relation(from: String) -> Relation {
