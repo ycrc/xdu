@@ -488,10 +488,17 @@ impl Inspection {
             ));
             lines.push((
                 "Permissions",
-                if man.mirror_permissions {
-                    "mirrored from the source".into()
-                } else {
-                    "not mirrored".into()
+                match man.mirror {
+                    None => "not mirrored".into(),
+                    Some(mode) => match man.admin_group.as_deref() {
+                        None | Some("none") => {
+                            format!("mirrored from the source ({})", mode.as_str())
+                        }
+                        Some(g) => format!(
+                            "mirrored from the source ({}), admin group {g}",
+                            mode.as_str()
+                        ),
+                    },
                 },
             ));
         }
@@ -611,7 +618,9 @@ impl Inspection {
                 "size_mode": m.size_mode,
                 "split": { "depth": split.depth, "patterns": split.patterns },
                 "snapshot_dirs": m.snapshot_dirs.as_ref().map(|d| d.names().to_vec()),
-                "mirror_permissions": m.mirror_permissions,
+                "mirror_permissions": m.mirror.is_some(),
+                "mirror_mode": m.mirror.map(|mode| mode.as_str()),
+                "admin_group": m.admin_group,
             })
         });
         let (oldest, newest) = match self.written_range() {

@@ -176,7 +176,8 @@ xdu /home -o /var/lib/xdu/home -j 16 -B 100000
 | `-k, --block-size` | Round sizes up to block size (e.g., `128K`). Implies `--apparent-size` | |
 | `--include-snapshots` | Also index snapshot directories | Skipped |
 | `--snapshot-dir NAME` | Also skip directories named NAME as snapshots (repeatable) | `.snapshots`, `.snapshot` |
-| `--mirror-permissions` | Give each partition directory its source directory's group access | Off, or the index's saved setting |
+| `--mirror-permissions[=acl\|chown]` | Give each partition directory its source directory's read access, by ACL entries or by its group | Off, or the index's saved setting |
+| `--admin-group GROUP` | With `--mirror-permissions`, the group that can read every directory (`none` for no group) | `support`, or the index's saved setting |
 
 Directories named `.snapshots` (GPFS) or `.snapshot` (NetApp, PowerScale, VAST) are skipped
 wherever they occur: each snapshot is a copy of the tree around it, so indexing it counts the same
@@ -191,23 +192,29 @@ compared.
 #### Sharing one index with many groups
 
 An index of `/gpfs/gibbs/project` built as root can be read by each group for its own projects
-alone. With `--mirror-permissions`, each partition directory takes the group of its source
-directory and the read and search bits that directory grants its group and others:
+alone. With `--mirror-permissions`, each partition directory grants the owner and group of its
+source directory, by POSIX ACL entries, the read and search bits that directory grants them, and
+the admin group (`--admin-group`, default `support`) gets read and search on every directory:
 
 ```bash
 sudo xdu /gpfs/gibbs/project -o /shared/index/project --mirror-permissions
-ls -l /shared/index/project      # alice: drwxr-x--- root pi_alice
-xdu-view -i /shared/index/project   # a member of pi_alice sees alice only
+getfacl /shared/index/project/alice   # owner root, group root; group:pi_alice:r-x, group:support:r-x
+xdu-view -i /shared/index/project     # a member of pi_alice sees alice only; support sees all
 ```
 
-The owner stays root and write access is never copied, since a group that could write its
-partition could add rows naming any path to an index an administrator's `xdu-rm` reads. The
-source directory's owner gets its read and search access through a POSIX ACL entry instead
-(`user:alice:r-x`), which only root can change, so a private 0700 home under `--split-depth 2`
-stays readable by its owner; this needs POSIX ACLs on the index filesystem. Setgid and sticky
-bits and the source's own ACLs are not copied; `__root__` is root's alone. The index root, its
-`.xdu-complete` marker and `_xdu.json` must stay world-readable. The setting is saved in
-`_xdu.json`, so `-p` runs apply it too.
+Run as root, `xdu` owns every directory and file of the index as `root:root`, so no project group
+is charged quota for it, and its umask does not apply. Write access is never copied, since a group
+that could write its partition could add rows naming any path to an index an administrator's
+`xdu-rm` reads. Setgid and sticky bits and the source's own ACLs are not copied; `__root__` is
+open to root and the admin group alone. The index root is 0755, and its `.xdu-complete` marker,
+`_xdu.json` and every chunk are 0644. The setting is saved in `_xdu.json`, so later runs, `-p`
+runs included, apply it too.
+
+On a filesystem without POSIX ACLs, `--mirror-permissions=chown` gives each partition directory
+its source directory's group instead. A directory has one group, so the source's owner gets
+nothing and the admin group reads only partitions open to others; `xdu` warns with a count. Run by
+an ordinary user, `xdu` keeps that user's owner and group, its umask narrows every mode, and under
+`chown` it can give a directory only a group the user belongs to.
 
 Every reader leaves out the partitions it cannot open and prints a note on stderr saying how many
 directories it left out. A partition lists every file below its directory, so a group can see the

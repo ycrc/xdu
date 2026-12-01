@@ -485,16 +485,24 @@ pinned `httpfs`, with the glob a bound parameter (`lib::parquet_source`); `xdu-r
   comparison hides a directory unreadable in either index from both sides (`DiffSide::hidden`),
   or every file in it would read as added or removed. The crawler keeps the strict
   `list_partitions`, since a partition it cannot see is one it cannot prune.
-- **Mirrored access:** under `--mirror-permissions` (local output only; recorded as
-  `mirror_permissions` in `_xdu.json` and applied by every later run) `LocalSink` gives each index
-  directory, before its first chunk, the source directory's group and `crawl::mirrored_mode`: the
-  source's group and other read and search bits, owner `rwx`, and never group or other write,
-  setuid, setgid or sticky. Write access would let a group plant rows naming any path in an index
-  `xdu-rm` reads, so widening `mirrored_mode` is a security change. The source's owner, unless it
-  is the crawler, gets its owner read and search bits as a POSIX ACL entry (`crawl::owner_acl`,
-  set after the chmod, since a chmod rewrites an ACL's mask); never as ownership, since an owner
-  can chmod. `__root__` stays 0700, chunks are 0644, the source's own ACLs are not copied, and a
-  failure, including a filesystem without POSIX ACLs, fails the run with the directory closed.
+- **Mirrored access:** under `--mirror-permissions[=acl|chown]` (local output only; recorded in
+  `_xdu.json` as `mirror_permissions: true`, kept a boolean so an older xdu still reads the index as
+  mirrored, plus `mirror_mode` and `admin_group`, all applied by every later run) `LocalSink` gives
+  each index directory, before its first chunk, the access `crawl::plan_dir_access` computes from
+  the source directory and the run's `crawl::Access`. Read and search only: never group or other
+  write, setuid, setgid or sticky, since write access would let a group plant rows naming any path
+  in an index `xdu-rm` reads, so widening `plan_dir_access` or `mirrored_mode` is a security
+  change. `acl` keeps the crawler's owner and group and grants the source's owner and group, and
+  the `--admin-group` (default `support`, skipped with a warning where it does not exist), by
+  named POSIX ACL entries (`crawl::access_acl`, set after the chmod, since a chmod rewrites an
+  ACL's mask); the index root's ACL is set in `preflight`, so a filesystem without ACLs fails
+  before the marker is cleared. `chown` gives the directory the source's group instead and counts
+  the owner and admin-group shortfalls (`IndexSink::access_notes`). Root writes everything 0:0
+  (only `chown`'s partition groups differ), so no source group is charged quota, and ignores its
+  umask; any other crawler keeps its owner and group, ANDs every mode with its umask, and under
+  `chown` gives only its own groups, keeping a directory's group bits 0 otherwise. The index root
+  is 0755, `__root__` 0700 plus the admin group, and chunks, the marker and `_xdu.json` 0644. A
+  `--partition` run naming another mode or admin group is refused.
 - **Run-level completion marker:** `<outdir>/.xdu-complete` (`COMPLETION_MARKER`, `lib.rs`) — a
   dotfile and not a `.parquet`, so the readers' glob never mistakes it for a chunk. Per-chunk
   `.partial`→rename is atomic for one *file* but cannot express whether the **run** finished: when one
@@ -546,7 +554,8 @@ pinned `httpfs`, with the glob a bound parameter (`lib::parquet_source`); `xdu-r
 
 - `xdu DIR -o/--outdir DIR|s3://BUCKET/PREFIX [-j/--jobs N (env XDU_JOBS, dflt 4)] [-B/--buffsize N (100000)]
   [--apparent-size] [-k/--block-size SIZE] [-p/--partition NAMES [-r/--recursive]]
-  [--split-depth N] [--split PATHS] [--split-file FILE] [--allow-errors] [--mirror-permissions]`
+  [--split-depth N] [--split PATHS] [--split-file FILE] [--allow-errors]
+  [--mirror-permissions[=acl|chown]] [--admin-group GROUP]`
   — `--allow-errors` is **opt-in**: by default any walk/stat error fails the run non-zero and no
   completion marker is written; with it, unreadable entries are counted, reported on stderr, the run
   exits 0, and the marker records the tolerated `errors=N`.

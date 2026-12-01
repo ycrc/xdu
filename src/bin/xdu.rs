@@ -16,21 +16,21 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use jwalk::{Parallelism, WalkDirGeneric};
 use rayon::ThreadPoolBuilder;
 
-use xdu::cli::XduArgs;
+use xdu::cli::{DEFAULT_ADMIN_GROUP, MirrorMode, XduArgs};
 use xdu::crawl::{
-    CrawlStats, EntryError, IndexSink, LocalSink, PartitionBuffer, SplitSkip, TopEntry,
-    build_split_work_queue, classify_io_error, completion_marker_contents_for, file_measurements,
-    lossy_path, remove_stale_partition,
+    Access, CrawlStats, EntryError, IndexSink, LocalSink, PartitionBuffer, SplitSkip, TopEntry,
+    apply_file_access, build_split_work_queue, classify_io_error, completion_marker_contents_for,
+    file_measurements, lossy_path, remove_stale_partition,
 };
 use xdu::layout::{
-    MANIFEST_VERSION, Manifest, SnapshotDirs, SplitPoint, SplitSpec, is_nested, list_partitions,
-    normalize_partition_arg, resolve_split_points, split_keys,
+    MANIFEST_FILE, MANIFEST_VERSION, Manifest, SnapshotDirs, SplitPoint, SplitSpec, is_nested,
+    list_partitions, normalize_partition_arg, resolve_split_points, split_keys,
 };
 use xdu::s3::{IndexLocator, ProcessEnv, S3Settings, S3Sink};
 use xdu::{
     INDEX_FORMAT_VERSION, LogLevel, NESTED_INDEX_FORMAT_VERSION, ROOT_PARTITION, SizeMode,
     format_bytes, format_count, format_log_record, format_partition_progress, format_speed,
-    get_schema, parse_size,
+    get_schema, parse_size, resolve_group,
 };
 
 /// Crawl a directory tree using concurrent per-partition walks with a shared thread pool.
@@ -81,7 +81,7 @@ fn crawl(
     recursive: bool,
     allow_errors: bool,
     snapshots: &SnapshotDirs,
-    mirror: bool,
+    mirror: Option<MirrorMode>,
     is_tty: bool,
 ) -> Result<CrawlStats> {
     // Build shared rayon thread pool for jwalk walkers
@@ -162,8 +162,8 @@ fn crawl(
         } else {
             opts.push_str(&format!(", skip={}", snapshots.names().join(",")));
         }
-        if mirror {
-            opts.push_str(", mirror-permissions");
+        if let Some(mode) = mirror {
+            opts.push_str(&format!(", mirror-permissions={}", mode.as_str()));
         }
         let msg = format!("Indexing {}{} ({opts})", top_dir.display(), filter_desc);
         eprintln!("{}", format_log_record(LogLevel::Info, &msg));
@@ -677,6 +677,70 @@ fn split_spec(args: &XduArgs, existing: Option<&Manifest>) -> Result<SplitSpec> 
     })
 }
 
+/// The run's `--mirror-permissions` access, and the admin group name to record, from the
+/// command line and the index's manifest; `None` when the index is not mirrored.
+///
+/// The mode and admin group are sticky. A `--partition` run naming others than the index's is
+/// refused, since it would leave partitions under two schemes; a full run sets every directory
+/// again, so it may change them. The default admin group is skipped with a warning where it
+/// does not exist, and is then not recorded; a named or recorded one that does not resolve is
+/// an error.
+fn mirror_access(
+    args: &XduArgs,
+    recorded: Option<&Manifest>,
+    warn: &dyn Fn(&str),
+) -> Result<Option<(Access, Option<String>)>> {
+    let partial = args.partition.is_some();
+    let recorded_mode = recorded.and_then(|m| m.mirror);
+    if let (Some(asked), Some(indexed)) = (args.mirror_permissions, recorded_mode)
+        && asked != indexed
+        && partial
+    {
+        anyhow::bail!(
+            "The existing index mirrors permissions with --mirror-permissions={}; this run asks \
+             for {}. Repeat the index's setting, or run without --partition to change it",
+            indexed.as_str(),
+            asked.as_str()
+        );
+    }
+    let Some(mode) = args.mirror_permissions.or(recorded_mode) else {
+        if args.admin_group.is_some() {
+            anyhow::bail!("--admin-group needs --mirror-permissions");
+        }
+        return Ok(None);
+    };
+    let recorded_group = recorded.and_then(|m| m.admin_group.clone());
+    if let (Some(asked), Some(indexed)) = (&args.admin_group, &recorded_group)
+        && asked != indexed
+        && partial
+    {
+        anyhow::bail!(
+            "The existing index grants admin group {indexed}; this run asks for {asked}. Repeat \
+             the index's --admin-group, or run without --partition to change it"
+        );
+    }
+    let (name, named) = match args.admin_group.clone().or(recorded_group) {
+        Some(name) => (name, true),
+        None => (DEFAULT_ADMIN_GROUP.to_string(), false),
+    };
+    let (gid, record) = if name == "none" {
+        (None, Some(name))
+    } else {
+        match resolve_group(&name) {
+            Ok(gid) => (Some(gid), Some(name)),
+            Err(e) if named => anyhow::bail!("--admin-group: {e}"),
+            Err(_) => {
+                warn(&format!(
+                    "warning: no group '{name}' for the default --admin-group; no admin group \
+                     is granted"
+                ));
+                (None, None)
+            }
+        }
+    };
+    Ok(Some((Access::of_process(mode, gid), record)))
+}
+
 fn main() -> Result<()> {
     let is_tty = stderr().is_terminal();
     match run(is_tty) {
@@ -725,34 +789,44 @@ fn run(is_tty: bool) -> Result<()> {
     // `local_outdir` is the index directory when there is one: the manifest and the
     // stale-partition sweep exist only there.
     // `mirror` is `--mirror-permissions`, or the index's own record of it: once an index's
-    // partitions carry their sources' group access, a later run that did not would add
-    // partitions any user could read.
-    let (sink, local_outdir, mirror): (Arc<dyn IndexSink>, Option<std::path::PathBuf>, bool) =
-        match IndexLocator::parse(args.outdir.as_os_str())? {
-            IndexLocator::Local(outdir) => {
-                fs::create_dir_all(&outdir).with_context(|| {
-                    format!("Failed to create output directory: {}", outdir.display())
-                })?;
-                let outdir = outdir.canonicalize()?;
-                let mirror = args.mirror_permissions
-                    || Manifest::load(&outdir)?.is_some_and(|m| m.mirror_permissions);
-                let mut sink = LocalSink::new(outdir.clone());
-                if mirror {
-                    sink = sink.mirroring(top_dir.clone());
-                }
-                (Arc::new(sink), Some(outdir), mirror)
+    // partitions carry their sources' access, a later run that did not would add partitions
+    // any user could read. It is resolved here, before any thread exists, since reading the
+    // umask means setting it.
+    let warn = |msg: &str| {
+        if is_tty {
+            eprintln!("{msg}");
+        } else {
+            eprintln!("{}", format_log_record(LogLevel::Warn, msg));
+        }
+    };
+    let (sink, local_outdir, mirror) = match IndexLocator::parse(args.outdir.as_os_str())? {
+        IndexLocator::Local(outdir) => {
+            fs::create_dir_all(&outdir).with_context(|| {
+                format!("Failed to create output directory: {}", outdir.display())
+            })?;
+            let outdir = outdir.canonicalize()?;
+            let recorded = Manifest::load(&outdir)?;
+            let mirror = mirror_access(&args, recorded.as_ref(), &warn)?;
+            let mut sink = LocalSink::new(outdir.clone());
+            if let Some((ref access, _)) = mirror {
+                sink = sink.mirroring(top_dir.clone(), access.clone());
             }
-            IndexLocator::S3(locator) => {
-                if args.mirror_permissions {
-                    anyhow::bail!(
-                        "--mirror-permissions needs a local output directory; an s3:// index \
-                         has no directories to carry permissions"
-                    );
-                }
-                let settings = S3Settings::resolve(&ProcessEnv)?;
-                (Arc::new(S3Sink::connect(&locator, &settings)?), None, false)
+            let sink: Arc<dyn IndexSink> = Arc::new(sink);
+            (sink, Some(outdir), mirror)
+        }
+        IndexLocator::S3(locator) => {
+            if args.mirror_permissions.is_some() || args.admin_group.is_some() {
+                anyhow::bail!(
+                    "--mirror-permissions needs a local output directory; an s3:// index \
+                     has no directories to carry permissions"
+                );
             }
-        };
+            let settings = S3Settings::resolve(&ProcessEnv)?;
+            let sink: Arc<dyn IndexSink> = Arc::new(S3Sink::connect(&locator, &settings)?);
+            (sink, None, None)
+        }
+    };
+    let mirror_mode = mirror.as_ref().map(|(access, _)| access.mode);
 
     let schema = get_schema();
 
@@ -882,9 +956,12 @@ fn run(is_tty: bool) -> Result<()> {
         args.recursive,
         args.allow_errors,
         &snapshots,
-        mirror,
+        mirror_mode,
         is_tty,
     )?;
+    for note in sink.access_notes() {
+        warn(&format!("warning: {note}"));
+    }
 
     if let Some(ref outdir) = local_outdir {
         // A full run owns the whole index: a partition that is no longer a split point
@@ -919,10 +996,14 @@ fn run(is_tty: bool) -> Result<()> {
             split: spec.clone(),
             size_mode: size_label.clone(),
             snapshot_dirs: Some(snapshots.clone()),
-            mirror_permissions: mirror,
+            mirror: mirror_mode,
+            admin_group: mirror.as_ref().and_then(|(_, group)| group.clone()),
         }
         .save(outdir)
         .with_context(|| format!("Failed to write manifest in {}", outdir.display()))?;
+        if let Some((ref access, _)) = mirror {
+            apply_file_access(&outdir.join(MANIFEST_FILE), access)?;
+        }
     }
 
     let elapsed = start_time.elapsed();

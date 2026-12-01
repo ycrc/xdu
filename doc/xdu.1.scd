@@ -6,7 +6,7 @@ xdu - build a distributed file metadata index in Parquet format
 
 # SYNOPSIS
 
-*xdu* _DIR_ *-o* _OUTDIR_ \[*-j* _N_] \[*-B* _N_] \[*--apparent-size*] \[*-k* _SIZE_] \[*-p* _NAMES_ \[*-r*]] \[*--split-depth* _N_] \[*--split* _PATHS_] \[*--split-file* _FILE_] \[*--allow-errors*] \[*--include-snapshots* | *--snapshot-dir* _NAME_] \[*--mirror-permissions*]
+*xdu* _DIR_ *-o* _OUTDIR_ \[*-j* _N_] \[*-B* _N_] \[*--apparent-size*] \[*-k* _SIZE_] \[*-p* _NAMES_ \[*-r*]] \[*--split-depth* _N_] \[*--split* _PATHS_] \[*--split-file* _FILE_] \[*--allow-errors*] \[*--include-snapshots* | *--snapshot-dir* _NAME_] \[*--mirror-permissions*\[=_HOW_]] \[*--admin-group* _GROUP_]
 
 # DESCRIPTION
 
@@ -91,12 +91,21 @@ _DIR_
 	*--include-snapshots*. The list is saved with the index, and a *-p* run
 	must give the same names.
 
-*--mirror-permissions*
-	Give each partition directory of the index the group of the source
-	directory at the same path, and that group's and others' read and search
-	access to it, so each group can read only its own partitions. See
-	_SHARING AN INDEX_. Local _OUTDIR_ only. The setting is saved with the
-	index, and every later run applies it.
+*--mirror-permissions*\[=_HOW_]
+	Give each directory of the index the read and search access the source
+	directory at the same path grants its owner, its group and others, so each
+	can read only its own partitions. _HOW_ is *acl*, the default, which grants
+	them by POSIX ACL entries, or *chown*, which gives the directory the
+	source's group instead, for a filesystem without POSIX ACLs. See _SHARING AN
+	INDEX_. Local _OUTDIR_ only. The setting is saved with the index, and every
+	later run applies it.
+
+*--admin-group* _GROUP_
+	With *--mirror-permissions*, the group given read and search access to
+	every directory of the index, so its members can read all of it. The
+	default is support, skipped with a warning where no such group exists;
+	*none* grants no group. A group named here, or saved with the index, must
+	exist. The setting is saved with the index.
 
 *-h*, *--help*
 	Print help information.
@@ -134,26 +143,46 @@ nested partitions; a flat index records version 2.
 
 An index built as root over many groups' directories can be read by each group
 for its own directories alone. With *--mirror-permissions*, each directory of
-_OUTDIR_ takes the group of the source directory at the same path, and its mode
-grants the group and others whichever of read and search the source grants
-them. The owner stays the user running *xdu*, which alone can write: a group
-that could write its partition could add rows naming any path, and the index is
-what *xdu-rm*(1) reads. The source directory's owner, when it is not the user
-running *xdu*, gets whichever of read and search its owner bits grant through a
-POSIX ACL entry, which only the index directory's owner can change; *ls* then
-shows the ACL mask as the group bits. This needs POSIX ACLs on the filesystem
-holding _OUTDIR_, and a run that cannot set one fails, leaving the directory
-closed. The setuid, setgid and sticky bits are not copied, and neither are the
-source's own ACLs, so access a source directory grants only through an ACL is
-not granted in the index. *\_\_root\_\_*, which holds the files lying directly
-in _DIR_, is readable by the owner alone. Each chunk is mode 0644; its
-directory decides who reads it.
+_OUTDIR_ grants the owner, group and others of the source directory at the same
+path whichever of read and search the source grants each of them. Write access
+stays with the user running *xdu*: a group that could write its partition could
+add rows naming any path, and the index is what *xdu-rm*(1) reads. The setuid,
+setgid and sticky bits are not copied, and neither are the source's own ACLs,
+so access a source directory grants only through an ACL is not granted in the
+index.
+
+With *acl*, the default, each directory keeps the owner and group of the user
+running *xdu*, and the source's owner and group get POSIX ACL entries, which
+only the directory's owner can change; *ls* then shows the ACL mask as the
+group bits. The admin group gets an entry on every directory, so its members
+read the whole index. A filesystem without POSIX ACLs fails the run before any
+partition is written.
+
+With *chown*, each directory takes the group of its source directory instead.
+A directory has one group, so the source's owner is not granted anything, and
+the admin group reads a partition only where it is the source's group or the
+source is open to others; *xdu* counts the directories that fall short and
+warns.
+
+Run as root, *xdu* owns every directory and file it writes as root and group
+root, whatever group the parent of _OUTDIR_ passes on, so no user or group is
+charged quota for the index; under *chown* the partition directories' groups
+are the exception. Its umask does not apply: the modes are the ones above.
+Run as another user, *xdu* keeps its own owner and group, and its umask
+narrows every mode it sets; under *chown* it can give a directory only a group
+it belongs to, and a directory whose source group it cannot give keeps its own
+group with no group access.
+
+_OUTDIR_ is mode 0755, so every user can list the partitions, and
+*\_\_root\_\_*, which holds the files lying directly in _DIR_, is open to the
+owner and the admin group alone. Each chunk, the completion marker and
+\_xdu.json are mode 0644: the readers refuse an index whose marker they cannot
+read, and a chunk's directory decides who reads it.
 
 A new directory is created mode 0700 and given its access before any chunk is
 written into it, and an existing one is set again on every run, so a change to
-a source directory reaches the index at the next run. _OUTDIR_ itself, the
-completion marker and \_xdu.json must stay readable by every user, since the
-readers refuse an index whose marker they cannot read.
+a source directory reaches the index at the next run. A *-p* run naming another
+_HOW_ or admin group than the index's is refused; a full run may change them.
 
 A reader leaves out the partitions it cannot open and says so on standard
 error. A partition lists every file below its directory, including files in a

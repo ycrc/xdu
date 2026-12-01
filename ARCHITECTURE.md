@@ -58,7 +58,8 @@ compares two indexes one partition at a time.
   refuses an index with no marker or a version it does not understand, and warns when the marker
   records tolerated errors.
 - `_xdu.json` — the manifest: crawl root, split spec, size mode, the skipped snapshot names and
-  whether partition directories carry their sources' group access (`mirror_permissions`).
+  whether and how partition directories carry their sources' access (`mirror_permissions`,
+  `mirror_mode`, `admin_group`).
   A later run reuses the split spec, and a `-p` run refuses a different one, so partitions never
   overlap.
 
@@ -105,14 +106,18 @@ when the partition is finalized, then prunes higher-numbered chunks left by an e
 Each chunk is atomic; a partition as a whole is not.
 
 **Access** (`--mirror-permissions`, `LocalSink::mirroring`). Before a partition's first chunk,
-`LocalSink` creates each directory of its key mode 0700, gives it the group of the source directory
-at the same relative path, and sets `crawl::mirrored_mode`: `rwx` for the crawler and whichever of
-read and search the source grants its group and others, never write, setuid, setgid or sticky. The
-source directory's owner, unless it is the crawler, gets its read and search bits through a POSIX
-access ACL entry (`crawl::owner_acl`, written as `system.posix_acl_access`), never through
-ownership, which would let it chmod its way to write access. `__root__` stays 0700 and chunks are
-0644, so the directory alone decides who reads them. The manifest records the setting, and every
-later run applies it.
+`LocalSink` creates each directory of its key mode 0700 and gives it what `crawl::plan_dir_access`
+computes from the source directory at the same relative path and the run's `crawl::Access` (mode,
+euid, umask, admin group, the crawler's groups): read and search only, never write, setuid, setgid
+or sticky. In the `acl` mode the directory keeps the crawler's owner and group, and the source's
+owner and group and the admin group get named entries of a POSIX access ACL (`crawl::access_acl`,
+written as `system.posix_acl_access`), never ownership, which would let an owner chmod its way to
+write access. In the `chown` mode it takes the source's group, as filesystems without ACLs allow.
+Root writes every directory and file as 0:0, so the index charges no source group's quota, and
+ignores its umask; another crawler's umask bounds each mode. `preflight` sets the index root
+first, so a filesystem without ACLs fails before the marker is cleared. Chunks, the marker and the
+manifest are 0644, so the directory alone decides who reads them. The manifest records the
+setting, and every later run applies it.
 
 **Attestation.** After a full run, partitions that are no longer split points are removed
 (`crawl::remove_stale_partition`) and the manifest is saved. If any error was not tolerated the run

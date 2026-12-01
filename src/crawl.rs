@@ -13,6 +13,7 @@ use std::fs::{self, Metadata};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -24,6 +25,7 @@ use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 
 use crate::SizeMode;
+use crate::cli::MirrorMode;
 use crate::layout::{SplitPoint, key_depth, key_in_subtree};
 
 /// The index-layout names, which readers share — re-exported so crawl-side code reads
@@ -147,8 +149,253 @@ pub trait IndexSink: Send + Sync {
     /// Write the completion marker. Only ever called on a run's success path.
     fn write_marker(&self, contents: &str) -> Result<()>;
 
+    /// What the run could not grant that `--mirror-permissions` asked for, one line each.
+    fn access_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Where the completion marker lives, for the record that names it.
     fn marker_location(&self) -> String;
+}
+
+/// The access a `--mirror-permissions` run gives the index, fixed before the crawl starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Access {
+    pub mode: MirrorMode,
+    /// The crawler's effective uid. Root owns everything it writes as 0:0, so no user or group
+    /// is charged quota for an index it builds.
+    pub euid: u32,
+    /// The crawler's umask, which bounds every mode a run other than root's sets.
+    pub umask: u32,
+    /// The group given read and search on every index directory, `--admin-group`.
+    pub admin_gid: Option<u32>,
+    /// The groups a crawler other than root may give a directory: its effective group and its
+    /// supplementary groups.
+    pub groups: Vec<u32>,
+}
+
+impl Access {
+    /// The calling process's access. The umask can only be read by setting it, so this sets
+    /// and restores it, and must run before any thread exists.
+    pub fn of_process(mode: MirrorMode, admin_gid: Option<u32>) -> Access {
+        // SAFETY: umask, geteuid and getegid cannot fail; the set-and-restore is not
+        // observable by another thread because none exists yet.
+        let (umask, euid, egid) = unsafe {
+            let umask = libc::umask(0o077);
+            libc::umask(umask);
+            (umask as u32, libc::geteuid(), libc::getegid())
+        };
+        let mut groups = vec![egid];
+        let mut buf = vec![0 as libc::gid_t; 1024];
+        // SAFETY: the buffer holds 1024 gids and getgroups writes at most that many.
+        let n = unsafe { libc::getgroups(buf.len() as libc::c_int, buf.as_mut_ptr()) };
+        groups.extend(buf.iter().take(n.max(0) as usize));
+        Access {
+            mode,
+            euid,
+            umask,
+            admin_gid,
+            groups,
+        }
+    }
+
+    fn is_root(&self) -> bool {
+        self.euid == 0
+    }
+
+    /// The permission bits a mode may keep: all of them for root, which builds an index for
+    /// others to read, and otherwise those the umask leaves.
+    fn keep(&self) -> u32 {
+        if self.is_root() {
+            0o777
+        } else {
+            0o777 & !self.umask
+        }
+    }
+
+    fn may_give_group(&self, gid: u32) -> bool {
+        self.is_root() || self.groups.contains(&gid)
+    }
+
+    /// The mode of every file the index holds: chunks, the marker and the manifest. The
+    /// directories decide who reads them.
+    pub fn file_mode(&self) -> u32 {
+        0o644 & self.keep()
+    }
+
+    /// The owner and group root gives what it writes, overriding a setgid parent's group.
+    fn root_ownership(&self) -> (Option<u32>, Option<u32>) {
+        if self.is_root() {
+            (Some(0), Some(0))
+        } else {
+            (None, None)
+        }
+    }
+}
+
+/// The owner, group and mode of a source directory, as `--mirror-permissions` reads them.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceAccess {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+impl SourceAccess {
+    pub fn of(meta: &Metadata) -> SourceAccess {
+        SourceAccess {
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode(),
+        }
+    }
+}
+
+/// A directory of a mirrored index.
+#[derive(Clone, Copy, Debug)]
+pub enum IndexDir {
+    /// The index root, which every reader lists.
+    Root,
+    /// `__root__`, the crawl root's loose files, whose access no one group's can stand for.
+    RootPartition,
+    /// A partition directory, or a directory above a nested one, and its source directory.
+    Mirrors(SourceAccess),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AclTag {
+    User,
+    Group,
+}
+
+/// A named entry of a POSIX access ACL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AclEntry {
+    pub tag: AclTag,
+    pub id: u32,
+    pub perm: u32,
+}
+
+/// Who a chown-mode directory could not grant the access the plan called for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shortfall {
+    /// The source's owner, which only an ACL entry can name.
+    pub owner: bool,
+    /// The source's group, which a crawler other than root could not give the directory.
+    pub group: bool,
+    /// The admin group, which cannot share a partition directory with the source's group.
+    pub admin: bool,
+}
+
+/// What `LocalSink` sets on one index directory, in this order: ownership, mode, then the ACL,
+/// since a chown clears setgid and a chmod of a directory with an ACL rewrites its mask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirAccess {
+    pub owner: Option<u32>,
+    pub group: Option<u32>,
+    pub mode: u32,
+    /// The named entries of an ACL-mode directory, possibly none; `None` removes any ACL.
+    pub acl: Option<Vec<AclEntry>>,
+    pub shortfall: Shortfall,
+}
+
+/// The access of one index directory. Read and search only, never write: a group that could
+/// write its partition could plant rows naming any path, and the index is what an
+/// administrator's `xdu-rm` reads. Setuid, setgid and sticky are never set.
+///
+/// In the ACL mode the directory keeps the crawler's owner and group, root's 0:0 included, so
+/// no source group is charged quota for it, and the source's owner and group get named
+/// entries. The group-owner entry grants nothing, as the crawler's group is not a source's.
+/// The umask of a crawler other than root bounds the owner, group and other bits; the named
+/// entries are what mirroring adds, as a default ACL's are.
+///
+/// In the chown mode the directory takes the source's group when the crawler may give it, and
+/// otherwise keeps the crawler's group with no group access, narrower rather than wider.
+pub fn plan_dir_access(dir: IndexDir, access: &Access) -> DirAccess {
+    let keep = access.keep();
+    let (owner, mut group) = access.root_ownership();
+    let mut shortfall = Shortfall::default();
+    match access.mode {
+        MirrorMode::Acl => {
+            let mut entries = Vec::new();
+            let mode = match dir {
+                IndexDir::Root => 0o755,
+                IndexDir::RootPartition => 0o700,
+                IndexDir::Mirrors(source) => {
+                    let owner_perm = (source.mode >> 6) & 0o5;
+                    if source.uid != access.euid && owner_perm != 0 {
+                        entries.push(AclEntry {
+                            tag: AclTag::User,
+                            id: source.uid,
+                            perm: owner_perm,
+                        });
+                    }
+                    let group_perm = (source.mode >> 3) & 0o5;
+                    if group_perm != 0 {
+                        entries.push(AclEntry {
+                            tag: AclTag::Group,
+                            id: source.gid,
+                            perm: group_perm,
+                        });
+                    }
+                    0o700 | (source.mode & 0o005)
+                }
+            };
+            if let Some(gid) = access.admin_gid {
+                entries.push(AclEntry {
+                    tag: AclTag::Group,
+                    id: gid,
+                    perm: 0o5,
+                });
+            }
+            DirAccess {
+                owner,
+                group,
+                mode: mode & keep,
+                acl: Some(entries),
+                shortfall,
+            }
+        }
+        MirrorMode::Chown => {
+            let mode = match dir {
+                IndexDir::Root => 0o755,
+                IndexDir::RootPartition => match access.admin_gid {
+                    Some(gid) if access.may_give_group(gid) => {
+                        group = Some(gid);
+                        0o750
+                    }
+                    Some(_) => {
+                        shortfall.admin = true;
+                        0o700
+                    }
+                    None => 0o700,
+                },
+                IndexDir::Mirrors(source) => {
+                    let group_perm = (source.mode >> 3) & 0o5;
+                    shortfall.owner = source.uid != access.euid && (source.mode >> 6) & 0o5 != 0;
+                    let mode = if access.may_give_group(source.gid) {
+                        group = Some(source.gid);
+                        mirrored_mode(source.mode)
+                    } else {
+                        shortfall.group = group_perm != 0;
+                        0o700 | (source.mode & 0o005)
+                    };
+                    let admin_reads = |gid| {
+                        (group == Some(gid) && group_perm == 0o5) || source.mode & 0o005 == 0o005
+                    };
+                    shortfall.admin = access.admin_gid.is_some_and(|gid| !admin_reads(gid));
+                    mode
+                }
+            };
+            DirAccess {
+                owner,
+                group,
+                mode: mode & keep,
+                acl: None,
+                shortfall,
+            }
+        }
+    }
 }
 
 /// An index in a local directory: each chunk written as `NNNNNN.parquet.partial`, renamed
@@ -156,12 +403,14 @@ pub trait IndexSink: Send + Sync {
 /// up to the first gap, and the marker a file at the index root.
 pub struct LocalSink {
     outdir: PathBuf,
-    /// The crawl root when `--mirror-permissions` is in force: each index directory then takes
-    /// the group access of the source directory at the same relative path.
-    mirror: Option<PathBuf>,
+    /// The crawl root and the run's access when `--mirror-permissions` is in force: each index
+    /// directory then takes the access of the source directory at the same relative path.
+    mirror: Option<(PathBuf, Access)>,
     /// The index directories already given their access in this run, so a directory shared by
     /// several nested partitions is set once.
     prepared: Mutex<HashSet<String>>,
+    /// Directories that fell short of the plan, by who lost access: owner, group, admin.
+    shortfalls: [AtomicUsize; 3],
 }
 
 impl LocalSink {
@@ -170,25 +419,69 @@ impl LocalSink {
             outdir,
             mirror: None,
             prepared: Mutex::new(HashSet::new()),
+            shortfalls: Default::default(),
         }
     }
 
-    /// Give every partition directory its source directory's group access (see
-    /// `mirrored_mode`) before its first chunk is written.
-    pub fn mirroring(mut self, root: PathBuf) -> Self {
-        self.mirror = Some(root);
+    /// Give every index directory its source directory's access (see `plan_dir_access`)
+    /// before its first chunk is written.
+    pub fn mirroring(mut self, root: PathBuf, access: Access) -> Self {
+        self.mirror = Some((root, access));
         self
     }
 
-    /// Create the directories of `partition` and set each one's group and mode from the
-    /// source directory at the same relative path, before anything is written into them.
+    /// Set one directory's planned access, failing with the directory no wider than it was.
+    fn apply_dir_access(&self, dir: &Path, plan: &DirAccess, mode: MirrorMode) -> Result<()> {
+        if plan.owner.is_some() || plan.group.is_some() {
+            std::os::unix::fs::chown(dir, plan.owner, plan.group).with_context(|| {
+                format!(
+                    "Failed to give {} the owner {:?} and group {:?}",
+                    dir.display(),
+                    plan.owner,
+                    plan.group
+                )
+            })?;
+        }
+        if plan.acl.is_none() {
+            remove_access_acl(dir)
+                .with_context(|| format!("Failed to remove the ACL of {}", dir.display()))?;
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(plan.mode))
+            .with_context(|| format!("Failed to set the mode of {}", dir.display()))?;
+        if let Some(ref entries) = plan.acl {
+            set_access_acl(dir, &access_acl(plan.mode, entries)).with_context(|| {
+                format!(
+                    "Failed to set the ACL of {}; --mirror-permissions={} needs POSIX ACLs on \
+                     the index filesystem, and --mirror-permissions=chown does without them",
+                    dir.display(),
+                    mode.as_str()
+                )
+            })?;
+        }
+        let s = plan.shortfall;
+        for (count, short) in self.shortfalls.iter().zip([s.owner, s.group, s.admin]) {
+            if short {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_file_access(&self, path: &Path) -> Result<()> {
+        match self.mirror {
+            Some((_, ref access)) => apply_file_access(path, access),
+            None => Ok(()),
+        }
+    }
+
+    /// Create the directories of `partition` and set each one's access from the source
+    /// directory at the same relative path, before anything is written into them.
     ///
-    /// A new directory is created 0700, so until its mode is set only the crawler can enter
-    /// it. An existing one is set again, so a change to a source directory's access reaches
-    /// the index at the next run. `__root__` holds the loose files of the crawl root, whose
-    /// access no one group's can stand for, and stays the crawler's alone. A failure fails the
-    /// run with the directory no wider than it was.
-    fn prepare_partition_dir(&self, root: &Path, partition: &str) -> Result<()> {
+    /// A new directory is created 0700, so until its access is set only the crawler can
+    /// enter it. An existing one is set again, so a change to a source directory's access
+    /// reaches the index at the next run. A failure fails the run with the directory no wider
+    /// than it was.
+    fn prepare_partition_dir(&self, root: &Path, access: &Access, partition: &str) -> Result<()> {
         let mut prepared = self.prepared.lock().unwrap();
         let mut rel = String::new();
         for component in partition.split('/') {
@@ -207,54 +500,38 @@ impl LocalSink {
                 }
                 _ => {}
             }
-            let (mode, owner) = if partition == ROOT_PARTITION {
-                (0o700, None)
+            let kind = if partition == ROOT_PARTITION {
+                IndexDir::RootPartition
             } else {
                 let source = root.join(&rel);
                 let meta = fs::symlink_metadata(&source).with_context(|| {
                     format!("Failed to read the access of {}", source.display())
                 })?;
-                std::os::unix::fs::chown(&dir, None, Some(meta.gid())).with_context(|| {
-                    format!("Failed to give {} the group {}", dir.display(), meta.gid())
-                })?;
-                // SAFETY: geteuid cannot fail.
-                let crawler = unsafe { libc::geteuid() };
-                let owner_perm = (meta.mode() >> 6) & 0o5;
-                let owner =
-                    (meta.uid() != crawler && owner_perm != 0).then_some((meta.uid(), owner_perm));
-                (mirrored_mode(meta.mode()), owner)
+                IndexDir::Mirrors(SourceAccess::of(&meta))
             };
-            // The mode first, then the ACL: a chmod of a directory carrying an ACL rewrites
-            // its mask, not its group entry. Without an owner entry, an ACL left by an
-            // earlier run, when the source had another owner, is removed before the chmod.
-            if owner.is_none() {
-                remove_access_acl(&dir)
-                    .with_context(|| format!("Failed to remove the ACL of {}", dir.display()))?;
-            }
-            fs::set_permissions(&dir, fs::Permissions::from_mode(mode))
-                .with_context(|| format!("Failed to set the mode of {}", dir.display()))?;
-            if let Some((uid, perm)) = owner {
-                set_access_acl(&dir, &owner_acl(mode, uid, perm)).with_context(|| {
-                    format!(
-                        "Failed to give the source owner {} access to {} by an ACL; \
-                         --mirror-permissions needs POSIX ACLs on the index filesystem when a \
-                         source directory is owned by anyone but the crawler",
-                        uid,
-                        dir.display()
-                    )
-                })?;
-            }
+            self.apply_dir_access(&dir, &plan_dir_access(kind, access), access.mode)?;
             prepared.insert(rel.clone());
         }
         Ok(())
     }
 }
 
-/// The mode of an index directory whose source directory has mode `source`: read and search
-/// for the crawler, and for the group and others whichever of read and search the source
-/// grants them. Write access and the setuid, setgid and sticky bits are never copied: a group
-/// that could write its partition could plant rows naming any path, and the index is what an
-/// administrator's `xdu-rm` reads.
+/// Give a file of a mirrored index the run's file mode and, for root, the ownership 0:0.
+pub fn apply_file_access(path: &Path, access: &Access) -> Result<()> {
+    let (owner, group) = access.root_ownership();
+    if owner.is_some() {
+        std::os::unix::fs::chown(path, owner, group)
+            .with_context(|| format!("Failed to give {} to root", path.display()))?;
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(access.file_mode()))
+        .with_context(|| format!("Failed to set the mode of {}", path.display()))
+}
+
+/// The mode of an index directory whose source directory has mode `source`, in the chown
+/// mode: read and search for the crawler, and for the group and others whichever of read and
+/// search the source grants them. Write access and the setuid, setgid and sticky bits are
+/// never copied: a group that could write its partition could plant rows naming any path, and
+/// the index is what an administrator's `xdu-rm` reads.
 pub fn mirrored_mode(source: u32) -> u32 {
     0o700 | (source & 0o055)
 }
@@ -264,18 +541,20 @@ pub fn mirrored_mode(source: u32) -> u32 {
 const ACCESS_ACL_XATTR: &[u8] = b"system.posix_acl_access\0";
 
 /// The POSIX access ACL, in the kernel's `system.posix_acl_access` encoding, for an index
-/// directory of mode `mode` that also grants user `uid` the bits `perm`.
+/// directory of mode `mode` that also grants each named entry its bits.
 ///
-/// The source owner is not the index directory's owner, since an owner can change a mode or an
-/// ACL and so could write its partition. A named entry gives that owner the read and search
-/// its owner bits grant in the source, and only the crawler, which owns the directory, can
-/// change it. The mask covers the named entry and the group entry, so `stat` reports the
-/// mask's bits as the group's while the group itself keeps only its own.
-pub fn owner_acl(mode: u32, uid: u32, perm: u32) -> Vec<u8> {
+/// No named user is the index directory's owner, since an owner can change a mode or an ACL
+/// and so could write its partition; only the crawler, which owns the directory, can change
+/// the entries. Two entries naming one id, such as a source group that is also the admin
+/// group, merge, since the kernel refuses a duplicate. The mask covers the named entries and
+/// the group entry, so `stat` reports the mask's bits as the group's while the group itself
+/// keeps only its own. With no named entry the ACL is the mode alone and carries no mask.
+pub fn access_acl(mode: u32, entries: &[AclEntry]) -> Vec<u8> {
     const VERSION: u32 = 2;
     const USER_OBJ: u16 = 0x01;
     const USER: u16 = 0x02;
     const GROUP_OBJ: u16 = 0x04;
+    const GROUP: u16 = 0x08;
     const MASK: u16 = 0x10;
     const OTHER: u16 = 0x20;
     const UNDEFINED_ID: u32 = u32::MAX;
@@ -284,13 +563,30 @@ pub fn owner_acl(mode: u32, uid: u32, perm: u32) -> Vec<u8> {
         acl.extend_from_slice(&(perm as u16).to_le_bytes());
         acl.extend_from_slice(&id.to_le_bytes());
     }
+    let mut named: Vec<AclEntry> = Vec::new();
+    let mut sorted = entries.to_vec();
+    sorted.sort_by_key(|e| (e.tag, e.id));
+    for e in sorted {
+        match named.last_mut() {
+            Some(last) if last.tag == e.tag && last.id == e.id => last.perm |= e.perm,
+            _ => named.push(e),
+        }
+    }
     let group = (mode >> 3) & 0o7;
     let mut acl = VERSION.to_le_bytes().to_vec();
     // Entries in the order the kernel requires: by tag, then by id.
     entry(&mut acl, USER_OBJ, (mode >> 6) & 0o7, UNDEFINED_ID);
-    entry(&mut acl, USER, perm, uid);
+    for e in named.iter().filter(|e| e.tag == AclTag::User) {
+        entry(&mut acl, USER, e.perm, e.id);
+    }
     entry(&mut acl, GROUP_OBJ, group, UNDEFINED_ID);
-    entry(&mut acl, MASK, group | perm, UNDEFINED_ID);
+    for e in named.iter().filter(|e| e.tag == AclTag::Group) {
+        entry(&mut acl, GROUP, e.perm, e.id);
+    }
+    if !named.is_empty() {
+        let mask = named.iter().fold(group, |m, e| m | e.perm);
+        entry(&mut acl, MASK, mask, UNDEFINED_ID);
+    }
     entry(&mut acl, OTHER, mode & 0o7, UNDEFINED_ID);
     acl
 }
@@ -338,8 +634,8 @@ fn remove_access_acl(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Elsewhere there is no `system.posix_acl_access`, so a source directory owned by anyone but
-/// the crawler fails the run rather than leaving its owner shut out without a word.
+/// Elsewhere there is no `system.posix_acl_access`, so the ACL mode fails at the index root,
+/// before any partition is written.
 #[cfg(not(target_os = "linux"))]
 fn set_access_acl(_path: &Path, _acl: &[u8]) -> std::io::Result<()> {
     Err(std::io::Error::new(
@@ -354,6 +650,47 @@ fn remove_access_acl(_path: &Path) -> std::io::Result<()> {
 }
 
 impl IndexSink for LocalSink {
+    /// Under `--mirror-permissions`, set the index root's access. In the ACL mode this is the
+    /// run's first ACL, so a filesystem without POSIX ACLs fails here, with any marker intact
+    /// and no partition written.
+    fn preflight(&self) -> Result<()> {
+        if let Some((_, ref access)) = self.mirror {
+            let plan = plan_dir_access(IndexDir::Root, access);
+            self.apply_dir_access(&self.outdir, &plan, access.mode)?;
+        }
+        Ok(())
+    }
+
+    fn access_notes(&self) -> Vec<String> {
+        let [owner, group, admin] = self
+            .shortfalls
+            .each_ref()
+            .map(|c| c.load(Ordering::Relaxed));
+        let mut notes = Vec::new();
+        if owner > 0 {
+            notes.push(format!(
+                "{owner} index director{} not grant the source directory's owner access: \
+                 --mirror-permissions=chown cannot name a user",
+                if owner == 1 { "y does" } else { "ies do" }
+            ));
+        }
+        if group > 0 {
+            notes.push(format!(
+                "{group} index director{} not grant the source directory's group access: a \
+                 crawler other than root can give a directory only its own groups",
+                if group == 1 { "y does" } else { "ies do" }
+            ));
+        }
+        if admin > 0 {
+            notes.push(format!(
+                "{admin} index director{} not readable by the admin group: under \
+                 --mirror-permissions=chown a directory has one group",
+                if admin == 1 { "y is" } else { "ies are" }
+            ));
+        }
+        notes
+    }
+
     fn clear_marker(&self) -> Result<()> {
         clear_completion_marker(&self.outdir)
     }
@@ -361,7 +698,7 @@ impl IndexSink for LocalSink {
     fn put_chunk(&self, partition: &str, id: usize, bytes: Vec<u8>) -> Result<()> {
         let partition_dir = self.outdir.join(partition);
         match self.mirror {
-            Some(ref root) => self.prepare_partition_dir(root, partition)?,
+            Some((ref root, ref access)) => self.prepare_partition_dir(root, access, partition)?,
             None => fs::create_dir_all(&partition_dir).with_context(|| {
                 format!(
                     "Failed to create partition dir: {}",
@@ -375,12 +712,8 @@ impl IndexSink for LocalSink {
         fs::write(&partial_path, bytes)
             .with_context(|| format!("Failed to create file: {}", partial_path.display()))?;
         // The directory decides who reads a mirrored partition, so its chunks are readable by
-        // whoever can enter it, whatever the crawler's umask.
-        if self.mirror.is_some() {
-            fs::set_permissions(&partial_path, fs::Permissions::from_mode(0o644))
-                .with_context(|| format!("Failed to set the mode of {}", partial_path.display()))?;
-        }
-        Ok(())
+        // whoever can enter it.
+        self.apply_file_access(&partial_path)
     }
 
     fn finalize_partition(&self, partition: &str, count: usize) -> Result<usize> {
@@ -417,7 +750,8 @@ impl IndexSink for LocalSink {
     }
 
     fn write_marker(&self, contents: &str) -> Result<()> {
-        write_completion_marker(&self.outdir, contents)
+        write_completion_marker(&self.outdir, contents)?;
+        self.apply_file_access(&completion_marker_path(&self.outdir))
     }
 
     fn marker_location(&self) -> String {
@@ -951,10 +1285,8 @@ impl PartitionBuffer {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_owner_acl_encoding() {
-        let acl = owner_acl(0o750, 4242, 0o5);
-        let entries: Vec<(u16, u16, u32)> = acl[4..]
+    fn acl_entries(acl: &[u8]) -> Vec<(u16, u16, u32)> {
+        acl[4..]
             .chunks(8)
             .map(|e| {
                 (
@@ -963,21 +1295,200 @@ mod tests {
                     u32::from_le_bytes([e[4], e[5], e[6], e[7]]),
                 )
             })
-            .collect();
+            .collect()
+    }
+
+    fn user(id: u32, perm: u32) -> AclEntry {
+        AclEntry {
+            tag: AclTag::User,
+            id,
+            perm,
+        }
+    }
+
+    fn group(id: u32, perm: u32) -> AclEntry {
+        AclEntry {
+            tag: AclTag::Group,
+            id,
+            perm,
+        }
+    }
+
+    #[test]
+    fn test_access_acl_encoding() {
+        let acl = access_acl(0o701, &[group(900, 0o5), user(4242, 0o5), group(77, 0o1)]);
         assert_eq!(u32::from_le_bytes(acl[..4].try_into().unwrap()), 2);
         assert_eq!(
-            entries,
+            acl_entries(&acl),
             vec![
                 (0x01, 0o7, u32::MAX),
                 (0x02, 0o5, 4242),
-                (0x04, 0o5, u32::MAX),
+                (0x04, 0o0, u32::MAX),
+                (0x08, 0o1, 77),
+                (0x08, 0o5, 900),
+                (0x10, 0o5, u32::MAX),
+                (0x20, 0o1, u32::MAX),
+            ],
+            "sorted by tag and id, the mask the union of the group class"
+        );
+        // A source group that is also the admin group is one entry, or the kernel refuses it.
+        let merged = access_acl(0o700, &[group(900, 0o1), group(900, 0o4)]);
+        assert_eq!(
+            acl_entries(&merged),
+            vec![
+                (0x01, 0o7, u32::MAX),
+                (0x04, 0o0, u32::MAX),
+                (0x08, 0o5, 900),
                 (0x10, 0o5, u32::MAX),
                 (0x20, 0o0, u32::MAX),
             ]
         );
-        // A group with no access still gets none: the mask covers the named owner alone.
-        let closed = owner_acl(0o700, 4242, 0o5);
-        assert_eq!(&closed[4 + 2 * 8 + 2..4 + 2 * 8 + 4], &0u16.to_le_bytes());
+        // No named entry: the mode alone, without a mask.
+        assert_eq!(
+            acl_entries(&access_acl(0o755, &[])),
+            vec![
+                (0x01, 0o7, u32::MAX),
+                (0x04, 0o5, u32::MAX),
+                (0x20, 0o5, u32::MAX)
+            ]
+        );
+    }
+
+    fn access(mode: MirrorMode, euid: u32, umask: u32, admin: Option<u32>) -> Access {
+        Access {
+            mode,
+            euid,
+            umask,
+            admin_gid: admin,
+            groups: vec![100, 300],
+        }
+    }
+
+    fn source(uid: u32, gid: u32, mode: u32) -> IndexDir {
+        IndexDir::Mirrors(SourceAccess { uid, gid, mode })
+    }
+
+    /// Root in the ACL mode: everything 0:0, so no source group is charged quota; the source's
+    /// owner, group and the admin group by named entries; write, setgid and sticky never.
+    #[test]
+    fn test_plan_acl_mode_as_root() {
+        let root = access(MirrorMode::Acl, 0, 0o077, Some(900));
+        let plan = plan_dir_access(source(4242, 500, 0o3775), &root);
+        assert_eq!(
+            plan,
+            DirAccess {
+                owner: Some(0),
+                group: Some(0),
+                mode: 0o705,
+                acl: Some(vec![user(4242, 0o5), group(500, 0o5), group(900, 0o5)]),
+                shortfall: Shortfall::default(),
+            },
+            "root's umask does not narrow an index built for others"
+        );
+        // A source closed to its group and others grants only its owner, and the admin group.
+        let closed = plan_dir_access(source(4242, 500, 0o700), &root);
+        assert_eq!(closed.mode, 0o700);
+        assert_eq!(closed.acl, Some(vec![user(4242, 0o5), group(900, 0o5)]));
+        // The crawler's own directory names no user.
+        let own = plan_dir_access(source(0, 500, 0o750), &root);
+        assert_eq!(own.acl, Some(vec![group(500, 0o5), group(900, 0o5)]));
+
+        let top = plan_dir_access(IndexDir::Root, &root);
+        assert_eq!((top.owner, top.group, top.mode), (Some(0), Some(0), 0o755));
+        assert_eq!(top.acl, Some(vec![group(900, 0o5)]));
+        let loose = plan_dir_access(IndexDir::RootPartition, &root);
+        assert_eq!(loose.mode, 0o700);
+        assert_eq!(loose.acl, Some(vec![group(900, 0o5)]));
+
+        let no_admin = access(MirrorMode::Acl, 0, 0, None);
+        assert_eq!(
+            plan_dir_access(IndexDir::RootPartition, &no_admin).acl,
+            Some(vec![])
+        );
+    }
+
+    /// Another user in the ACL mode keeps the owner and group it creates with, and its umask
+    /// bounds the mode; the named entries are what mirroring adds.
+    #[test]
+    fn test_plan_acl_mode_as_a_user() {
+        let user_run = access(MirrorMode::Acl, 1000, 0o027, Some(900));
+        let plan = plan_dir_access(source(4242, 500, 0o755), &user_run);
+        assert_eq!((plan.owner, plan.group), (None, None));
+        assert_eq!(plan.mode, 0o700, "others' bits removed by the umask");
+        assert_eq!(
+            plan.acl,
+            Some(vec![user(4242, 0o5), group(500, 0o5), group(900, 0o5)])
+        );
+        let top = plan_dir_access(IndexDir::Root, &user_run);
+        assert_eq!(top.mode, 0o750);
+        let open = access(MirrorMode::Acl, 1000, 0o022, None);
+        assert_eq!(plan_dir_access(source(1000, 500, 0o755), &open).mode, 0o705);
+    }
+
+    /// The chown mode: the source's group when the crawler may give it, else the crawler's
+    /// group with no group access; the owner and admin shortfalls are counted, never widened.
+    #[test]
+    fn test_plan_chown_mode() {
+        let root = access(MirrorMode::Chown, 0, 0o077, Some(900));
+        let plan = plan_dir_access(source(4242, 500, 0o2750), &root);
+        assert_eq!(
+            plan,
+            DirAccess {
+                owner: Some(0),
+                group: Some(500),
+                mode: 0o750,
+                acl: None,
+                shortfall: Shortfall {
+                    owner: true,
+                    group: false,
+                    admin: true,
+                },
+            }
+        );
+        // Readable by others: the admin group reads it without a group of its own.
+        let open = plan_dir_access(source(0, 500, 0o755), &root);
+        assert_eq!(open.shortfall, Shortfall::default());
+        // The admin group as the source's group reads it as that group.
+        let admins = plan_dir_access(source(0, 900, 0o750), &root);
+        assert!(!admins.shortfall.admin);
+
+        let loose = plan_dir_access(IndexDir::RootPartition, &root);
+        assert_eq!((loose.group, loose.mode), (Some(900), 0o750));
+        let top = plan_dir_access(IndexDir::Root, &root);
+        assert_eq!((top.owner, top.group, top.mode), (Some(0), Some(0), 0o755));
+
+        // A user may give only its own groups (100 and 300 here).
+        let user_run = access(MirrorMode::Chown, 1000, 0o022, Some(900));
+        let mine = plan_dir_access(source(1000, 300, 0o750), &user_run);
+        assert_eq!(
+            (mine.owner, mine.group, mine.mode),
+            (None, Some(300), 0o750)
+        );
+        assert!(!mine.shortfall.group);
+        let theirs = plan_dir_access(source(4242, 500, 0o755), &user_run);
+        assert_eq!((theirs.group, theirs.mode), (None, 0o705));
+        assert!(theirs.shortfall.group && theirs.shortfall.owner);
+        let loose = plan_dir_access(IndexDir::RootPartition, &user_run);
+        assert_eq!((loose.group, loose.mode), (None, 0o700));
+        assert!(loose.shortfall.admin);
+        let tight = access(MirrorMode::Chown, 1000, 0o077, None);
+        assert_eq!(
+            plan_dir_access(source(1000, 300, 0o755), &tight).mode,
+            0o700
+        );
+    }
+
+    #[test]
+    fn test_file_mode_follows_the_umask_except_for_root() {
+        assert_eq!(access(MirrorMode::Acl, 0, 0o077, None).file_mode(), 0o644);
+        assert_eq!(
+            access(MirrorMode::Acl, 1000, 0o077, None).file_mode(),
+            0o600
+        );
+        assert_eq!(
+            access(MirrorMode::Chown, 1000, 0o022, None).file_mode(),
+            0o644
+        );
     }
 
     /// The kernel takes the encoding, reports the mask as the group bits, and gives it back
@@ -993,7 +1504,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         // SAFETY: geteuid cannot fail.
-        let acl = owner_acl(0o700, unsafe { libc::geteuid() }, 0o5);
+        let acl = access_acl(0o700, &[user(unsafe { libc::geteuid() }, 0o5)]);
         match set_access_acl(&dir, &acl) {
             Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
                 eprintln!("skipped: no POSIX ACLs on {}", tmp.path().display());

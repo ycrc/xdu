@@ -104,14 +104,49 @@ pub struct XduArgs {
     )]
     pub snapshot_dir: Vec<String>,
 
-    /// Give each partition directory of the index its source directory's group and that
-    /// group's read and search access, and the source directory's owner theirs through an
-    /// ACL entry, so each reads only their own partitions. The owner stays the crawler, write
-    /// access stays with it, __root__ is the crawler's alone, and the source's own ACLs are
-    /// not copied. Local output only. Recorded in the index, so every later run applies it
-    /// too.
-    #[arg(long)]
-    pub mirror_permissions: bool,
+    /// Give each partition directory of the index the read and search access its source
+    /// directory grants its owner, its group and others, so each reads only their own
+    /// partitions. acl (the default) grants the owner and group by POSIX ACL entries and
+    /// fails up front on a filesystem without them; chown gives the directory the source's
+    /// group instead, and cannot grant the source's owner or the admin group. Write access
+    /// stays with the crawler, and the source's own ACLs are not copied. Local output only.
+    /// Recorded in the index, so every later run applies it too.
+    #[arg(
+        long,
+        value_name = "HOW",
+        num_args = 0..=1,
+        default_missing_value = "acl",
+        require_equals = true
+    )]
+    pub mirror_permissions: Option<MirrorMode>,
+
+    /// With --mirror-permissions, the group given read and search access to every index
+    /// directory, so its members read the whole index. Default: support, skipped with a note
+    /// when no such group exists; none disables it. Recorded in the index.
+    #[arg(long, value_name = "GROUP")]
+    pub admin_group: Option<String>,
+}
+
+/// The admin group `--mirror-permissions` grants when `--admin-group` is not given.
+pub const DEFAULT_ADMIN_GROUP: &str = "support";
+
+/// How `--mirror-permissions` carries a source directory's access into the index.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MirrorMode {
+    /// Named POSIX ACL entries; the directory keeps the crawler's owner and group
+    Acl,
+    /// The source's group as the directory's group; for filesystems without POSIX ACLs
+    Chown,
+}
+
+impl MirrorMode {
+    /// The name `_xdu.json` records and the flag takes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MirrorMode::Acl => "acl",
+            MirrorMode::Chown => "chown",
+        }
+    }
 }
 
 /// Arguments for `xdu-find` — the index query tool.

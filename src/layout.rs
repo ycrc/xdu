@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::cli::MirrorMode;
 use crate::{IndexLocator, ROOT_PARTITION};
 
 /// Index metadata written by `xdu` at the index root.
@@ -182,10 +183,27 @@ pub struct Manifest {
     /// any snapshot setting existed; that xdu walked them, but whether the tree had any is
     /// unknown.
     pub snapshot_dirs: Option<SnapshotDirs>,
-    /// Whether partition directories carry their source directories' group access
-    /// (`--mirror-permissions`). Once set, every later run applies it, or a `--partition` run
-    /// would add a partition any user could read.
-    pub mirror_permissions: bool,
+    /// How partition directories carry their source directories' access
+    /// (`--mirror-permissions`), or `None` when they do not. Once set, every later run applies
+    /// it, or a `--partition` run would add a partition any user could read.
+    pub mirror: Option<MirrorMode>,
+    /// The group `--admin-group` named, `none` included, or `None` when the manifest records
+    /// none: an index mirrored before the setting existed, or one whose default group did not
+    /// resolve.
+    pub admin_group: Option<String>,
+}
+
+/// The mirror mode a manifest records. `mirror_permissions: true` without `mirror_mode` is
+/// an index mirrored before the chown mode existed; it reads as `acl`, which grants the same
+/// owner and group the same bits by ACL entries instead of by the directory's group.
+fn mirror_field(v: &serde_json::Value) -> Option<MirrorMode> {
+    if !v["mirror_permissions"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    match v["mirror_mode"].as_str() {
+        Some("chown") => Some(MirrorMode::Chown),
+        _ => Some(MirrorMode::Acl),
+    }
 }
 
 impl Manifest {
@@ -231,7 +249,8 @@ impl Manifest {
             split: SplitSpec { depth, patterns },
             size_mode: v["size_mode"].as_str().unwrap_or("").to_string(),
             snapshot_dirs: snapshot_dirs_field(&v),
-            mirror_permissions: v["mirror_permissions"].as_bool().unwrap_or(false),
+            mirror: mirror_field(&v),
+            admin_group: v["admin_group"].as_str().map(String::from),
         }))
     }
 
@@ -247,8 +266,14 @@ impl Manifest {
         if let Some(ref dirs) = self.snapshot_dirs {
             v["snapshot_dirs"] = serde_json::json!(dirs.names());
         }
-        if self.mirror_permissions {
+        // The boolean stays a boolean: an xdu that predates `mirror_mode` reads anything else
+        // as unmirrored, and its `--partition` run would add a partition any user could read.
+        if let Some(mode) = self.mirror {
             v["mirror_permissions"] = serde_json::json!(true);
+            v["mirror_mode"] = serde_json::json!(mode.as_str());
+        }
+        if let Some(ref group) = self.admin_group {
+            v["admin_group"] = serde_json::json!(group);
         }
         let path = index.join(MANIFEST_FILE);
         let tmp = index.join(format!("{}.partial", MANIFEST_FILE));
@@ -850,12 +875,14 @@ mod tests {
             },
             size_mode: "disk-usage".into(),
             snapshot_dirs: Some(SnapshotDirs::new(false, &[".zfs".to_string()])),
-            mirror_permissions: true,
+            mirror: Some(MirrorMode::Chown),
+            admin_group: Some("support".into()),
         };
         m.save(tmp.path()).unwrap();
         let back = Manifest::load(tmp.path()).unwrap().unwrap();
         assert_eq!(back.root, "/data");
-        assert!(back.mirror_permissions);
+        assert_eq!(back.mirror, Some(MirrorMode::Chown));
+        assert_eq!(back.admin_group.as_deref(), Some("support"));
         assert_eq!(
             back.snapshot_dirs.unwrap().names(),
             [".snapshot", ".snapshots", ".zfs"]
@@ -863,6 +890,36 @@ mod tests {
         assert_eq!(back.split.patterns, vec!["a", "b"]);
         assert_eq!(back.split.depth, 2);
         assert!(!tmp.path().join("_xdu.json.partial").exists());
+    }
+
+    /// A manifest from before the chown mode records `mirror_permissions: true` alone; it
+    /// reads as the ACL mode with no admin group recorded. A boolean is still written, so an
+    /// older xdu keeps reading the index as mirrored.
+    #[test]
+    fn test_manifest_mirror_permissions_before_the_mode_existed() {
+        let tmp = TempDir::new().unwrap();
+        for (text, want) in [
+            (
+                r#"{"version":1,"root":"/d","mirror_permissions":true}"#,
+                Some(MirrorMode::Acl),
+            ),
+            (
+                r#"{"version":1,"root":"/d","mirror_permissions":false}"#,
+                None,
+            ),
+            (r#"{"version":1,"root":"/d"}"#, None),
+        ] {
+            fs::write(tmp.path().join(MANIFEST_FILE), text).unwrap();
+            let m = Manifest::load(tmp.path()).unwrap().unwrap();
+            assert_eq!(m.mirror, want, "{text}");
+            assert_eq!(m.admin_group, None);
+        }
+        let mut m = Manifest::load(tmp.path()).unwrap().unwrap();
+        m.mirror = Some(MirrorMode::Acl);
+        m.save(tmp.path()).unwrap();
+        let text = fs::read_to_string(tmp.path().join(MANIFEST_FILE)).unwrap();
+        assert!(text.contains(r#""mirror_permissions": true"#), "{text}");
+        assert!(text.contains(r#""mirror_mode": "acl""#), "{text}");
     }
 
     /// A manifest from before the list existed records `include_snapshots` alone. That xdu

@@ -1346,12 +1346,9 @@ fn give_another_group(dir: &std::path::Path) -> u32 {
     own
 }
 
-#[test]
-fn test_mirror_permissions_copies_each_source_directory_group_access() {
-    use std::os::unix::fs::MetadataExt;
-    let tmp = TempDir::new().unwrap();
-    let source = tmp.path().join("source");
-    let index = tmp.path().join("index");
+/// A source tree of three partitions whose access differs, plus a nested split point and a
+/// loose file. Returns the gid `a` holds.
+fn access_tree(source: &std::path::Path) -> u32 {
     for d in ["a", "b", "c", "p/q"] {
         fs::create_dir_all(source.join(d)).unwrap();
     }
@@ -1363,18 +1360,187 @@ fn test_mirror_permissions_copies_each_source_directory_group_access() {
     set_mode(&source.join("b"), 0o705);
     set_mode(&source.join("c"), 0o2770);
     set_mode(&source.join("p/q"), 0o750);
+    a_gid
+}
 
-    let (_, err, ok) = run_xdu(&[
-        "--apparent-size",
-        "--mirror-permissions",
-        "--split",
-        "p/q",
-        "-o",
-        index.to_str().unwrap(),
-        source.to_str().unwrap(),
-    ]);
+/// Run xdu under `umask`, so a test does not depend on the one it inherited.
+fn run_xdu_umask(umask: u32, args: &[&str]) -> (String, bool) {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(common::binary_path("xdu"));
+    cmd.args(args);
+    // SAFETY: umask is async-signal-safe and cannot fail.
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::umask(umask as libc::mode_t);
+            Ok(())
+        });
+    }
+    let out = cmd.output().expect("failed to spawn xdu");
+    (
+        String::from_utf8_lossy(&out.stderr).to_string(),
+        out.status.success(),
+    )
+}
+
+/// The entries of a path's POSIX access ACL as (tag, perm, id), or none without one.
+#[cfg(target_os = "linux")]
+fn acl_of(path: &std::path::Path) -> Vec<(u16, u16, u32)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let mut buf = vec![0u8; 512];
+    // SAFETY: both strings are NUL-terminated and `buf` is valid for its length.
+    let n = unsafe {
+        libc::getxattr(
+            c.as_ptr(),
+            c"system.posix_acl_access".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        return Vec::new();
+    }
+    buf[4..n as usize]
+        .chunks(8)
+        .map(|e| {
+            (
+                u16::from_le_bytes([e[0], e[1]]),
+                u16::from_le_bytes([e[2], e[3]]),
+                u32::from_le_bytes([e[4], e[5], e[6], e[7]]),
+            )
+        })
+        .collect()
+}
+
+/// The ACL mode: each partition directory keeps the crawler's group, so no source group is
+/// charged for it, and grants the source's group and the admin group by named entries. The
+/// admin group reaches the index root and `__root__` too. Everything the index holds follows
+/// the umask of a crawler other than root.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_mirror_permissions_acl_grants_by_named_entries() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    let index = tmp.path().join("index");
+    let a_gid = access_tree(&source);
+    // SAFETY: getegid cannot fail.
+    let crawler_gid = unsafe { libc::getegid() };
+    let admin = crawler_gid.to_string();
+
+    let (err, ok) = run_xdu_umask(
+        0o022,
+        &[
+            "--apparent-size",
+            "--mirror-permissions",
+            "--admin-group",
+            &admin,
+            "--split",
+            "p/q",
+            "-o",
+            index.to_str().unwrap(),
+            source.to_str().unwrap(),
+        ],
+    );
+    if !ok && err.contains("needs POSIX ACLs") {
+        eprintln!("skipped: no POSIX ACLs on {}", tmp.path().display());
+        return;
+    }
     assert!(ok, "xdu failed: {err}");
-    assert!(err.contains("mirror-permissions"), "{err}");
+    assert!(err.contains("mirror-permissions=acl"), "{err}");
+    assert_eq!(find_count(&index, &[]), 6);
+
+    // The named group entries, merged where the source's group is the admin group.
+    let group_entries = |dir: &str| -> Vec<(u16, u32)> {
+        acl_of(&index.join(dir))
+            .into_iter()
+            .filter(|e| e.0 == 0x08)
+            .map(|e| (e.1, e.2))
+            .collect()
+    };
+    let mut want_a = vec![(0o5, a_gid), (0o5, crawler_gid)];
+    want_a.sort_by_key(|e| e.1);
+    want_a.dedup();
+    assert_eq!(group_entries("a"), want_a);
+    assert_eq!(
+        fs::metadata(index.join("a")).unwrap().gid(),
+        crawler_gid,
+        "the directory keeps the crawler's group"
+    );
+    assert_eq!(
+        mode_of(&index.join("a")),
+        0o750,
+        "the group bits show the mask"
+    );
+    assert_eq!(mode_of(&index.join("b")), 0o755);
+    assert_eq!(
+        mode_of(&index.join("c")),
+        0o750,
+        "group write and setgid are not copied"
+    );
+    for dir in ["__root__", ""] {
+        assert_eq!(group_entries(dir), vec![(0o5, crawler_gid)], "{dir:?}");
+    }
+    assert_eq!(mode_of(&index), 0o755);
+    for file in ["a/000000.parquet", ".xdu-complete", "_xdu.json"] {
+        assert_eq!(mode_of(&index.join(file)), 0o644, "{file}");
+    }
+    let manifest = fs::read_to_string(index.join("_xdu.json")).unwrap();
+    assert!(
+        manifest.contains(r#""mirror_permissions": true"#),
+        "{manifest}"
+    );
+    assert!(manifest.contains(r#""mirror_mode": "acl""#), "{manifest}");
+    assert!(
+        manifest.contains(&format!(r#""admin_group": "{admin}""#)),
+        "{manifest}"
+    );
+
+    // A later run under a tighter umask, without the flags, keeps the recorded setting and
+    // narrows every mode it sets; the named entries stay.
+    let (err, ok) = run_xdu_umask(
+        0o077,
+        &[
+            "--apparent-size",
+            "-o",
+            index.to_str().unwrap(),
+            source.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "xdu failed: {err}");
+    assert_eq!(mode_of(&index.join("b")), 0o750, "others' bits removed");
+    assert_eq!(group_entries("a"), want_a);
+    for file in ["a/000000.parquet", ".xdu-complete", "_xdu.json"] {
+        assert_eq!(mode_of(&index.join(file)), 0o600, "{file}");
+    }
+}
+
+/// The chown mode: each partition directory takes its source directory's group and that
+/// group's and others' read and search access. A later run without the flag still applies it.
+#[test]
+fn test_mirror_permissions_chown_copies_each_source_directory_group_access() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    let index = tmp.path().join("index");
+    let a_gid = access_tree(&source);
+
+    let (err, ok) = run_xdu_umask(
+        0o022,
+        &[
+            "--apparent-size",
+            "--mirror-permissions=chown",
+            "--admin-group",
+            "none",
+            "--split",
+            "p/q",
+            "-o",
+            index.to_str().unwrap(),
+            source.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "xdu failed: {err}");
+    assert!(err.contains("mirror-permissions=chown"), "{err}");
     assert_eq!(find_count(&index, &[]), 6);
 
     assert_eq!(fs::metadata(index.join("a")).unwrap().gid(), a_gid);
@@ -1390,10 +1556,7 @@ fn test_mirror_permissions_copies_each_source_directory_group_access() {
     assert_eq!(mode_of(&index.join("__root__")), 0o700);
     assert_eq!(mode_of(&index.join("a/000000.parquet")), 0o644);
     let manifest = fs::read_to_string(index.join("_xdu.json")).unwrap();
-    assert!(
-        manifest.contains(r#""mirror_permissions": true"#),
-        "{manifest}"
-    );
+    assert!(manifest.contains(r#""mirror_mode": "chown""#), "{manifest}");
 
     // The index's record carries the setting: a later run without the flag still copies, and
     // a source directory's new mode reaches the index.
@@ -1408,7 +1571,62 @@ fn test_mirror_permissions_copies_each_source_directory_group_access() {
     ]);
     assert!(ok, "xdu -p a failed: {err}");
     assert_eq!(mode_of(&index.join("a")), 0o700);
-    assert!(err.contains("mirror-permissions"), "{err}");
+    assert!(err.contains("mirror-permissions=chown"), "{err}");
+
+    // A --partition run asking for the other mode or another admin group would leave the index
+    // under two schemes.
+    for flags in [
+        &["--mirror-permissions=acl"][..],
+        &["--admin-group", "0"][..],
+    ] {
+        let mut args = vec![
+            "-p",
+            "a",
+            "-o",
+            index.to_str().unwrap(),
+            source.to_str().unwrap(),
+        ];
+        args.extend_from_slice(flags);
+        let (_, err, ok) = run_xdu(&args);
+        assert!(!ok, "{flags:?}");
+        assert!(
+            err.contains("run without --partition to change it"),
+            "{err}"
+        );
+    }
+}
+
+/// `--admin-group` needs mirroring, and a group named on the command line must exist.
+#[test]
+fn test_admin_group_is_checked() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    fs::create_dir_all(source.join("a")).unwrap();
+    create_test_file(&source.join("a/1"), 10).unwrap();
+    let out = tmp.path().join("index");
+    let base = ["-o", out.to_str().unwrap(), source.to_str().unwrap()];
+
+    let (_, err, ok) = run_xdu(&[&["--admin-group", "none"][..], &base].concat());
+    assert!(!ok);
+    assert!(
+        err.contains("--admin-group needs --mirror-permissions"),
+        "{err}"
+    );
+
+    let (_, err, ok) = run_xdu(
+        &[
+            &[
+                "--mirror-permissions=chown",
+                "--admin-group",
+                "no-such-group-xdu",
+            ][..],
+            &base,
+        ]
+        .concat(),
+    );
+    assert!(!ok);
+    assert!(err.contains("--admin-group: unknown group"), "{err}");
+    assert!(!out.join(".xdu-complete").exists());
 }
 
 #[test]
@@ -1459,7 +1677,7 @@ fn chunks_under(index: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// Nested partitions under `--mirror-permissions`: a parent that holds no chunks of its own
+/// Nested partitions under `--mirror-permissions=chown`: a parent that holds no chunks of its own
 /// still takes its source's access, a parent stricter than its child stays stricter (so it
 /// guards the way in, as in the source), each nested partition takes its own source's access
 /// rather than its parent's, and an index first built without the flag is corrected.
@@ -1513,7 +1731,7 @@ fn test_mirror_permissions_with_nested_partitions() {
     set_mode(&s("g3"), 0o2775);
     set_mode(&s("g3/deep"), 0o711);
     set_mode(&s("g3/deep/inner"), 0o750);
-    split(&["--mirror-permissions"]);
+    split(&["--mirror-permissions=chown", "--admin-group", "none"]);
     assert_eq!(find_count(&index, &[]), 6);
 
     let expect = [
