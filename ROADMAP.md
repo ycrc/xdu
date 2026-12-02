@@ -205,6 +205,21 @@ failure that leaves no readable-but-wrong index.
 *Horizon: mid-term · Depends on: the self-describing marker; S3 as an index target, for the remote side (met, on `main` since #33) · Refs: —*
 **Seed:** [`issues/xdu-repack.md`](issues/xdu-repack.md)
 
+## Directory summary: per-directory rollups written with the index
+
+The index holds file rows only, so every directory total is a scan of the files below it: the
+unfiltered views an operator opens first, the top of a large tree, read the most rows, and
+`xdu-du` on one directory of the 948M-file project index reads every partition unless scoped with
+`-u`. The intent is a small per-partition table, one row per directory with direct and recursive
+counts, bytes and age bounds, written beside the chunks and rewritten with them, that unfiltered
+questions read instead; filtered ones scan as today, and an index without summaries answers as it
+does now. Stored under a name the readers' `**/*.parquet` glob cannot reach, so the chunk schema
+and format version stay unchanged, and inside each partition directory, so mirrored access covers
+it.
+
+*Horizon: mid-term · Depends on: — · Refs: raised 2026-12-01*
+**Seed:** [`issues/directory-summary.md`](issues/directory-summary.md)
+
 ## Bulk operations: `xdu-tar` slice archives for backup
 
 Second in the theme, after `xdu-cp` and `xdu-mv`, and built on their select-act engine, on `main`
