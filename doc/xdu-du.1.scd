@@ -47,7 +47,13 @@ the directories left out. A *-u* naming one is an error.
 
 _PATH_
 	An absolute path prefix as stored in the index, such as
-	/data/scratch/alice.
+	/data/scratch/alice. For an index built from a snapshot, such as
+	/data/.snapshots/@GMT-1, a live path below the snapshot directory's parent
+	is read as its copy in the snapshot, with a note on standard error: there
+	/data/scratch/alice is read as /data/.snapshots/@GMT-1/scratch/alice. A
+	path outside the crawl root, and outside the live tree a snapshot root
+	stands for, earns a warning, since no file of the index can lie under it.
+	Both need the index's \_xdu.json, so an S3 index's paths are read as given.
 
 *--help*
 	Print help information. *-h* means *--human-readable*, as in *du*(1).
@@ -84,6 +90,10 @@ Usage of every top-level directory, with a total:
 Usage of two directories:
 
 	xdu-du -i /index/scratch -h /data/scratch/alice /data/scratch/bob
+
+The same directory in an index of a snapshot of /data, by its live path:
+
+	xdu-du -i /index/data-snap -h /data/scratch/alice
 
 # SEE ALSO
 

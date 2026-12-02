@@ -579,7 +579,8 @@ pinned `httpfs`, with the glob a bound parameter (`lib::parquet_source`); `xdu-r
   `xdu-diff [-f/--files] [--status LIST] [-u NAME] [-p PATTERN] [--regex] [--min-delta SIZE]
   [-s/--sort name|delta|shrink|abs] [-l N] [-a] [--absolute] [-h] [--csv] OLD NEW` — in both, `-h`
   is `--human-readable` and help is `--help` alone; `xdu-diff` takes local indexes only and exits
-  0/1/2 like `diff`.
+  0/1/2 like `diff`. Against a local index whose root lies in a snapshot, `xdu-du` reads a live
+  `PATH` as its snapshot copy (`Manifest::locate`) and warns on one outside the root.
 - `xdu-report ext|owner [--by user|group|user,group]|age [--buckets DAYS,...]|cold DAYS
   [--max-depth N]` with `-i/--index DIR|s3://BUCKET/PREFIX (env XDU_INDEX) [-u NAME] [-p PATTERN]
   [--regex] [--min/max-size] [--owner] [--group] [--time atime|mtime|ctime (dflt mtime)]

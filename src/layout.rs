@@ -285,6 +285,77 @@ impl Manifest {
     }
 }
 
+/// The live path a crawl root inside a snapshot stands for: `/a/.snapshots/@GMT-x/b` is
+/// `/a/b`. The last component named in `snapshot_names` is removed with the snapshot's own
+/// name after it, since a snapshot directory holds one copy of its parent per snapshot. `None`
+/// when no such component is followed by a snapshot name.
+pub fn snapshot_live_path(root: &str, snapshot_names: &[&str]) -> Option<String> {
+    let comps: Vec<&str> = root.split('/').collect();
+    let at = comps
+        .iter()
+        .rposition(|c| !c.is_empty() && snapshot_names.contains(c))?;
+    if comps.get(at + 1).is_none_or(|c| c.is_empty()) {
+        return None;
+    }
+    let live: Vec<&str> = comps[..at]
+        .iter()
+        .chain(&comps[at + 2..])
+        .copied()
+        .collect();
+    let live = live.join("/");
+    Some(if live.is_empty() { "/".into() } else { live })
+}
+
+/// The remainder of `path` below `prefix`, empty for `prefix` itself, or `None` when `path`
+/// is not at or below it. Compared by component, so `/a/bc` is not below `/a/b`.
+fn path_below<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix == "/" {
+        return path.starts_with('/').then_some(path);
+    }
+    let rest = path.strip_prefix(prefix)?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+}
+
+/// Where a path a user named lies in an index, against its crawl root.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RootedPath {
+    /// At or below the crawl root, as stored.
+    Inside,
+    /// A live path whose copy the index holds under a snapshot root, rewritten to that copy.
+    Snapshot(String),
+    /// Neither: no row of the index can lie under it.
+    Outside,
+}
+
+impl Manifest {
+    /// Locate `path` (absolute, without a trailing slash) against the crawl root. A root inside
+    /// a snapshot directory, one of `DEFAULT_SNAPSHOT_DIRS` or of the names the crawl skipped,
+    /// stores every path under the snapshot, so the live path a user knows matches no row
+    /// unless it is rewritten.
+    pub fn locate(&self, path: &str) -> RootedPath {
+        if path_below(path, &self.root).is_some() {
+            return RootedPath::Inside;
+        }
+        let mut names: Vec<&str> = DEFAULT_SNAPSHOT_DIRS.to_vec();
+        if let Some(ref dirs) = self.snapshot_dirs {
+            names.extend(dirs.names().iter().map(String::as_str));
+        }
+        // A path inside some other snapshot is that snapshot's, not a live one.
+        if snapshot_live_path(path, &names).is_some() {
+            return RootedPath::Outside;
+        }
+        let mapped = snapshot_live_path(&self.root, &names).and_then(|live| {
+            // Below a live `/` the remainder is the whole path, so `/` itself leaves none.
+            let rest = path_below(path, &live)?.trim_end_matches('/');
+            Some(format!("{}{rest}", self.root))
+        });
+        match mapped {
+            Some(p) => RootedPath::Snapshot(p),
+            None => RootedPath::Outside,
+        }
+    }
+}
+
 /// The split spec a local index was built with; the flat layout when it has no manifest.
 pub fn index_split_spec(index: &Path) -> Result<SplitSpec> {
     Ok(Manifest::load(index)?.map(|m| m.split).unwrap_or_default())
@@ -920,6 +991,80 @@ mod tests {
         let text = fs::read_to_string(tmp.path().join(MANIFEST_FILE)).unwrap();
         assert!(text.contains(r#""mirror_permissions": true"#), "{text}");
         assert!(text.contains(r#""mirror_mode": "acl""#), "{text}");
+    }
+
+    #[test]
+    fn test_snapshot_live_path() {
+        let names = DEFAULT_SNAPSHOT_DIRS;
+        for (root, want) in [
+            ("/gpfs/project/.snapshots/@GMT-1", Some("/gpfs/project")),
+            (
+                "/gpfs/project/.snapshots/@GMT-1/lab/x",
+                Some("/gpfs/project/lab/x"),
+            ),
+            ("/vast/.snapshot/daily", Some("/vast")),
+            ("/.snapshots/s", Some("/")),
+            (
+                "/a/.snapshot/s1/b/.snapshot/s2/c",
+                Some("/a/.snapshot/s1/b/c"),
+            ),
+            ("/gpfs/project/.snapshots", None),
+            ("/gpfs/project/.snapshots/", None),
+            ("/gpfs/project/lab", None),
+            ("/gpfs/my.snapshots/s", None),
+        ] {
+            assert_eq!(snapshot_live_path(root, names).as_deref(), want, "{root}");
+        }
+        assert_eq!(
+            snapshot_live_path("/pool/.zfs/s", &[".zfs"]).as_deref(),
+            Some("/pool")
+        );
+    }
+
+    /// A live path is read as its copy in the snapshot the index was built from; a path under
+    /// the root is left alone, and one under neither is outside.
+    #[test]
+    fn test_manifest_locate() {
+        let mut m = Manifest {
+            version: MANIFEST_VERSION,
+            root: "/g/project/.snapshots/@GMT-1".into(),
+            split: SplitSpec::default(),
+            size_mode: "apparent-size".into(),
+            snapshot_dirs: None,
+            mirror: None,
+            admin_group: None,
+        };
+        let snap = |p: &str| RootedPath::Snapshot(p.to_string());
+        assert_eq!(
+            m.locate("/g/project/.snapshots/@GMT-1/a"),
+            RootedPath::Inside
+        );
+        assert_eq!(m.locate("/g/project/.snapshots/@GMT-1"), RootedPath::Inside);
+        assert_eq!(
+            m.locate("/g/project/a/b"),
+            snap("/g/project/.snapshots/@GMT-1/a/b")
+        );
+        assert_eq!(m.locate("/g/project"), snap("/g/project/.snapshots/@GMT-1"));
+        assert_eq!(m.locate("/g/projects/a"), RootedPath::Outside);
+        assert_eq!(
+            m.locate("/g/project/.snapshots/@GMT-2/a"),
+            RootedPath::Outside
+        );
+        assert_eq!(m.locate("/elsewhere"), RootedPath::Outside);
+
+        m.root = "/.snapshot/s".into();
+        assert_eq!(m.locate("/a"), snap("/.snapshot/s/a"));
+        assert_eq!(m.locate("/"), snap("/.snapshot/s"));
+
+        // A name only the crawl recorded as a snapshot directory counts too.
+        m.root = "/pool/.zfs/s".into();
+        assert_eq!(m.locate("/pool/a"), RootedPath::Outside);
+        m.snapshot_dirs = Some(SnapshotDirs::from_names(vec![".zfs".into()]));
+        assert_eq!(m.locate("/pool/a"), snap("/pool/.zfs/s/a"));
+
+        m.root = "/data".into();
+        assert_eq!(m.locate("/data/x"), RootedPath::Inside);
+        assert_eq!(m.locate("/database"), RootedPath::Outside);
     }
 
     /// A manifest from before the list existed records `include_snapshots` alone. That xdu

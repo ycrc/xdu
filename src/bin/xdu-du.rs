@@ -5,7 +5,7 @@ use clap::Parser;
 use duckdb::params_from_iter;
 
 use xdu::cli::XduDuArgs;
-use xdu::layout::top_level_key_sql;
+use xdu::layout::{Manifest, RootedPath, top_level_key_sql};
 use xdu::{IndexLocator, format_bytes, open_index, parquet_source};
 
 fn fmt_size(bytes: i64, human: bool) -> String {
@@ -22,6 +22,12 @@ fn main() -> Result<()> {
     if let IndexLocator::Local(ref path) = index {
         xdu::note_unreadable(path, args.partition.as_deref())?;
     }
+    // Only a local index has a manifest naming its crawl root; an S3 index's paths are read
+    // as given.
+    let manifest = match index {
+        IndexLocator::Local(ref path) => Manifest::load(path)?,
+        _ => None,
+    };
     let source = |filename: bool| parquet_source(&index, args.partition.as_deref(), filename);
 
     let stdout = io::stdout();
@@ -67,13 +73,34 @@ fn main() -> Result<()> {
              WHERE path = ? OR starts_with(path, ?)"
         );
         for path in &args.paths {
-            let path = path.trim_end_matches('/');
+            let shown = match path.trim_end_matches('/') {
+                "" => "/",
+                p => p,
+            };
+            let mut stored = shown.to_string();
+            if let Some(ref m) = manifest {
+                match m.locate(shown) {
+                    RootedPath::Snapshot(p) => {
+                        eprintln!("note: {shown} is read as {p}, its copy in the snapshot indexed");
+                        stored = p;
+                    }
+                    RootedPath::Outside => {
+                        eprintln!("warning: {shown} is outside the index's root {}", m.root);
+                    }
+                    RootedPath::Inside => {}
+                }
+            }
+            let below = if stored == "/" {
+                stored.clone()
+            } else {
+                format!("{stored}/")
+            };
             let mut params = source_params.clone();
-            params.push(path.to_string());
-            params.push(format!("{path}/"));
+            params.push(stored);
+            params.push(below);
             let size: i64 = conn.query_row(&sql, params_from_iter(&params), |r| r.get(0))?;
             grand_total += size;
-            writeln!(out, "{}\t{}", fmt_size(size, args.human_readable), path)?;
+            writeln!(out, "{}\t{}", fmt_size(size, args.human_readable), shown)?;
         }
     }
 
