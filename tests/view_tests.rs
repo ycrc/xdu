@@ -486,3 +486,211 @@ fn view_reads_an_index_under_a_key_value_directory_as_a_bare_one() {
     let per_key = 2 + 3 * filters * sorts * 2 + filters * (sorts + 1);
     assert_eq!(compared, KEYS.len() * per_key);
 }
+
+// ---- directory summaries ------------------------------------------------------------------
+
+use xdu::layout::{Manifest, readable_partitions};
+use xdu::summary::{Source, SummarySource, summary_source};
+use xdu::view_query::Relation;
+
+/// A tree whose directories differ in every column a listing shows: sizes, counts, times, modes,
+/// a directory holding only directories, quotes and `LIKE` metacharacters in names, and
+/// non-ASCII names.
+fn summary_view_tree(root: &Path, epoch: u64) {
+    let files: &[(&str, usize)] = &[
+        ("loose.txt", 10),
+        ("alice/a.txt", 100),
+        ("alice/sub/b.txt", 200),
+        ("alice/sub/deeper/c.dat", 3000),
+        ("alice/only/dirs/here/d.txt", 40),
+        ("alice/it's_50%/e.txt", 5),
+        ("bob/f.bin", 2_000_000),
+        ("bob/g.txt", 1),
+        ("proj/notes.txt", 7),
+        ("proj/big/x/1.txt", 1000),
+        ("proj/big/y/2.txt", 2000),
+        ("proj/big/top.txt", 3),
+        ("élan/über/ß.txt", 11),
+    ];
+    write_tree(root, files, epoch);
+    use std::os::unix::fs::PermissionsExt;
+    for (rel, mode) in [("alice/a.txt", 0o600), ("proj/big/y/2.txt", 0o640)] {
+        std::fs::set_permissions(root.join(rel), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+fn summaries_of(index: &Path) -> SummarySource {
+    let readable = readable_partitions(index, None).unwrap();
+    let root = Manifest::load(index).unwrap().unwrap().root;
+    summary_source(index, &readable.partitions, &root).expect("every partition has a summary")
+}
+
+/// Every listing an unfiltered xdu-view shows, under every sort, from the summaries and from
+/// the file rows: the same entries, and the summaries answered. Walks every directory.
+fn assert_views_match(index: &IndexLocator, s: &SummarySource) -> usize {
+    let conn = xdu::engine::open_connection().unwrap();
+    let mut compared = 0;
+    for sort_mode in SortMode::ALL.into_iter().filter(|m| !m.is_compare_only()) {
+        let (got, source) =
+            view_query::partitions_routed(&conn, index, Some(s), &[], sort_mode).unwrap();
+        let want =
+            view_query::partitions_in(&conn, &Relation::index_partitions(index), &[], sort_mode)
+                .unwrap();
+        assert!(!want.is_empty());
+        assert_eq!(source, Source::Summary);
+        assert_same_entries(&got, &want, sort_mode, &format!("partitions {sort_mode}"));
+        compared += 1;
+        for top in &want {
+            let rel = Relation::index(index, Some(&top.name));
+            let mut pending = vec![format!("{}/{}", s.root, top.name)];
+            while let Some(dir) = pending.pop() {
+                let (got, source) = view_query::directory_routed(
+                    &conn,
+                    index,
+                    Some(s),
+                    &top.name,
+                    &rel,
+                    &dir,
+                    &[],
+                    sort_mode,
+                )
+                .unwrap();
+                let want = view_query::directory_in(&conn, &rel, &dir, &[], sort_mode).unwrap();
+                assert!(!want.is_empty(), "{dir}");
+                assert_eq!(source, Source::Summary, "{dir}");
+                assert_same_entries(&got, &want, sort_mode, &format!("{dir} {sort_mode}"));
+                compared += 1;
+                pending.extend(want.iter().filter(|e| e.is_dir).map(|e| e.path.clone()));
+            }
+        }
+    }
+    compared
+}
+
+#[test]
+fn summary_view_lists_every_directory_as_the_file_rows_do() {
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // The third layout leaves every top-level directory but proj unsplit, so `__root__` is
+    // walked to full depth and its summary holds rows the file rows do not list.
+    let layouts: [(&[&str], usize); 3] = [
+        (&[], 11),
+        (&["--split", "proj/big,proj/big/x"], 11),
+        (&["--split-depth", "0", "--split", "proj/big/*"], 5),
+    ];
+    for (split, listings) in layouts {
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().join("tree");
+        summary_view_tree(&tree, epoch);
+        let index = tmp.path().join("index");
+        let mut args = vec!["--apparent-size", "-o", index.to_str().unwrap()];
+        args.extend_from_slice(split);
+        args.push(tree.to_str().unwrap());
+        let (_, err, ok) = common::run_xdu(&args);
+        assert!(ok, "{err}");
+        let index = index.canonicalize().unwrap();
+        let s = summaries_of(&index);
+        let compared = assert_views_match(&IndexLocator::Local(index), &s);
+        // 13 sorts, each listing the top level and every directory below it.
+        assert!(compared >= 13 * listings, "{split:?} {compared}");
+    }
+}
+
+/// Under `--split-depth 2` a partition key is a directory name below the top level, which
+/// any user who can write there chooses. A listing reads its owning partition's files with the
+/// key bound: a name that would close the statement's string literal neither changes the
+/// totals nor sends the listing to the file rows.
+#[test]
+fn summary_view_binds_a_nested_partition_key() {
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let injecting = "' || chr(47) || chr(42) || chr(42) || chr(47) || chr(42) || '.parquet', \
+                     hive_partitioning = false), range(3) --";
+    let tmp = TempDir::new().unwrap();
+    let tree = tmp.path().join("tree");
+    let files = [
+        (format!("a/{injecting}/f"), 5000),
+        ("a/q'x/g".to_string(), 7),
+        ("a/plain/h".to_string(), 3),
+        ("b/c/i".to_string(), 1),
+    ];
+    let files: Vec<(&str, usize)> = files.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+    write_tree(&tree, &files, epoch);
+    let index = tmp.path().join("index");
+    let (_, err, ok) = common::run_xdu(&[
+        "--apparent-size",
+        "--split-depth",
+        "2",
+        "-o",
+        index.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+    let index = index.canonicalize().unwrap();
+    let s = summaries_of(&index);
+    assert!(s.partitions.iter().any(|k| k == &format!("a/{injecting}")));
+    assert!(s.partitions.iter().any(|k| k == "a/q'x"));
+    let compared = assert_views_match(&IndexLocator::Local(index), &s);
+    // 13 sorts, each listing the top level, a and its three directories, b and b/c.
+    assert!(compared >= 13 * 7, "{compared}");
+}
+
+/// Any filter, or a comparison relation, sends a listing to the file rows; so does a summary
+/// that cannot be read, with the same entries.
+#[test]
+fn summary_view_falls_back_to_the_file_rows() {
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let tmp = TempDir::new().unwrap();
+    let tree = tmp.path().join("tree");
+    summary_view_tree(&tree, epoch);
+    let locator = build_index_at(&tree, &tmp.path().join("index"));
+    let IndexLocator::Local(ref index) = locator else {
+        unreachable!()
+    };
+    let s = summaries_of(index);
+    let conn = xdu::engine::open_connection().unwrap();
+    let filtered = QueryFilters::new().with_min_size(Some("1K")).unwrap();
+    let (_, source) = view_query::partitions_routed(
+        &conn,
+        &locator,
+        Some(&s),
+        &filtered.to_conditions(),
+        SortMode::Name,
+    )
+    .unwrap();
+    assert_eq!(source, Source::Rows);
+    let rel = Relation::index(&locator, Some("alice"));
+    let dir = format!("{}/alice", s.root);
+    let (_, source) = view_query::directory_routed(
+        &conn,
+        &locator,
+        Some(&s),
+        "alice",
+        &rel,
+        &dir,
+        &filtered.to_conditions(),
+        SortMode::Name,
+    )
+    .unwrap();
+    assert_eq!(source, Source::Rows);
+
+    std::fs::write(index.join("bob/.xdu-dirs"), b"not parquet").unwrap();
+    let (got, source) =
+        view_query::partitions_routed(&conn, &locator, Some(&s), &[], SortMode::Name).unwrap();
+    let want = view_query::partitions_in(
+        &conn,
+        &Relation::index_partitions(&locator),
+        &[],
+        SortMode::Name,
+    )
+    .unwrap();
+    assert_eq!(source, Source::Rows);
+    assert_eq!(got, want);
+}

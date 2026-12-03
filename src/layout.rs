@@ -464,6 +464,18 @@ pub fn resolve_split_points(
     let mut warnings = Vec::new();
 
     let insert = |points: &mut BTreeMap<String, PathBuf>, point: SplitPoint| -> Result<()> {
+        // A nested partition is a directory inside its parent partition's index directory,
+        // where that partition's summary already holds these names.
+        if let Some((_, name)) = point.key.rsplit_once('/')
+            && (name == crate::summary::SUMMARY_FILE || name == crate::summary::SUMMARY_PARTIAL)
+        {
+            anyhow::bail!(
+                "split point '{}' cannot be a partition: '{}' is the name of the directory \
+                 summary in its parent partition; split at its parent instead",
+                point.key,
+                name
+            );
+        }
         match points.get(&point.key) {
             Some(existing) if *existing != point.path => anyhow::bail!(
                 "two directories in {} map to the same partition name '{}' (a non-UTF-8 name \

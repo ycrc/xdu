@@ -1,0 +1,417 @@
+{
+  "schema": 1,
+  "label": "directory-summary 1ecf35b vs c6e3089, s5",
+  "mode": "s5",
+  "captured_at": "2026-12-02T18:37:15+00:00",
+  "xdu": {
+    "version": "0.6.0",
+    "git_commit": "315b180f8a4b25951077cce9ea7e0daf5fa4c4c9",
+    "git_dirty": true,
+    "measures_recorded_commit": true,
+    "binary": {
+      "path": "/gpfs/gibbs/project/support/rdb9/repos/xdu-mine/RUNS/bin/1ecf35b/xdu",
+      "bytes": 14491200,
+      "mtime": "2026-12-02T18:34:32+00:00"
+    }
+  },
+  "host": {
+    "os": "Linux",
+    "kernel": "4.18.0-553.129.1.el8_10.x86_64",
+    "arch": "x86_64",
+    "cpu": "Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz",
+    "cores": 8,
+    "ram_bytes": 404149428224,
+    "tree_filesystem": "ext4",
+    "repo_filesystem": "gpfs"
+  },
+  "runs": [
+    {
+      "scenario": "s5",
+      "variant": "A",
+      "scale": 8,
+      "jobs": 1,
+      "buffsize": 100000,
+      "size_mode": "apparent-size",
+      "generated_files": 819216,
+      "indexed_files": 819216,
+      "apparent_bytes": 870306085376,
+      "reps": 5,
+      "warmup_discarded": 1,
+      "wall_s": {
+        "median": 1.75,
+        "min": 1.74,
+        "max": 1.78,
+        "samples": [
+          1.77,
+          1.78,
+          1.75,
+          1.74,
+          1.74
+        ]
+      },
+      "files_per_sec": {
+        "median": 468123.4286,
+        "min": 460233.7079,
+        "max": 470813.7931,
+        "samples": [
+          462833.8983,
+          460233.7079,
+          468123.4286,
+          470813.7931,
+          470813.7931
+        ]
+      },
+      "peak_rss_bytes": {
+        "median": 17588224.0,
+        "min": 17555456.0,
+        "max": 17813504.0,
+        "samples": [
+          17588224.0,
+          17555456.0,
+          17641472.0,
+          17584128.0,
+          17813504.0
+        ]
+      },
+      "syscalls": null
+    },
+    {
+      "scenario": "s5",
+      "variant": "B",
+      "scale": 8,
+      "jobs": 1,
+      "buffsize": 100000,
+      "size_mode": "apparent-size",
+      "generated_files": 819216,
+      "indexed_files": 819216,
+      "apparent_bytes": 870306085376,
+      "reps": 5,
+      "warmup_discarded": 1,
+      "wall_s": {
+        "median": 1.72,
+        "min": 1.7,
+        "max": 1.72,
+        "samples": [
+          1.72,
+          1.72,
+          1.71,
+          1.72,
+          1.7
+        ]
+      },
+      "files_per_sec": {
+        "median": 476288.3721,
+        "min": 476288.3721,
+        "max": 481891.7647,
+        "samples": [
+          476288.3721,
+          476288.3721,
+          479073.6842,
+          476288.3721,
+          481891.7647
+        ]
+      },
+      "peak_rss_bytes": {
+        "median": 18411520.0,
+        "min": 18092032.0,
+        "max": 18550784.0,
+        "samples": [
+          18501632.0,
+          18411520.0,
+          18345984.0,
+          18092032.0,
+          18550784.0
+        ]
+      },
+      "syscalls": null
+    },
+    {
+      "scenario": "s5",
+      "variant": "A",
+      "scale": 8,
+      "jobs": 4,
+      "buffsize": 100000,
+      "size_mode": "apparent-size",
+      "generated_files": 819216,
+      "indexed_files": 819216,
+      "apparent_bytes": 870306085376,
+      "reps": 5,
+      "warmup_discarded": 1,
+      "wall_s": {
+        "median": 0.67,
+        "min": 0.65,
+        "max": 0.67,
+        "samples": [
+          0.66,
+          0.67,
+          0.67,
+          0.67,
+          0.65
+        ]
+      },
+      "files_per_sec": {
+        "median": 1222710.4478,
+        "min": 1222710.4478,
+        "max": 1260332.3077,
+        "samples": [
+          1241236.3636,
+          1222710.4478,
+          1222710.4478,
+          1222710.4478,
+          1260332.3077
+        ]
+      },
+      "peak_rss_bytes": {
+        "median": 29978624.0,
+        "min": 28336128.0,
+        "max": 35295232.0,
+        "samples": [
+          29978624.0,
+          35295232.0,
+          31809536.0,
+          28336128.0,
+          28692480.0
+        ]
+      },
+      "syscalls": null
+    },
+    {
+      "scenario": "s5",
+      "variant": "B",
+      "scale": 8,
+      "jobs": 4,
+      "buffsize": 100000,
+      "size_mode": "apparent-size",
+      "generated_files": 819216,
+      "indexed_files": 819216,
+      "apparent_bytes": 870306085376,
+      "reps": 5,
+      "warmup_discarded": 1,
+      "wall_s": {
+        "median": 0.66,
+        "min": 0.66,
+        "max": 0.67,
+        "samples": [
+          0.66,
+          0.67,
+          0.66,
+          0.66,
+          0.66
+        ]
+      },
+      "files_per_sec": {
+        "median": 1241236.3636,
+        "min": 1222710.4478,
+        "max": 1241236.3636,
+        "samples": [
+          1241236.3636,
+          1222710.4478,
+          1241236.3636,
+          1241236.3636,
+          1241236.3636
+        ]
+      },
+      "peak_rss_bytes": {
+        "median": 42717184.0,
+        "min": 38408192.0,
+        "max": 47398912.0,
+        "samples": [
+          47398912.0,
+          38408192.0,
+          43458560.0,
+          42692608.0,
+          42717184.0
+        ]
+      },
+      "syscalls": null
+    },
+    {
+      "scenario": "s5",
+      "variant": "A",
+      "scale": 8,
+      "jobs": 8,
+      "buffsize": 100000,
+      "size_mode": "apparent-size",
+      "generated_files": 819216,
+      "indexed_files": 819216,
+      "apparent_bytes": 870306085376,
+      "reps": 5,
+      "warmup_discarded": 1,
+      "wall_s": {
+        "median": 0.85,
+        "min": 0.84,
+        "max": 0.88,
+        "samples": [
+          0.88,
+          0.84,
+          0.85,
+          0.84,
+          0.86
+        ]
+      },
+      "files_per_sec": {
+        "median": 963783.5294,
+        "min": 930927.2727,
+        "max": 975257.1429,
+        "samples": [
+          930927.2727,
+          975257.1429,
+          963783.5294,
+          975257.1429,
+          952576.7442
+        ]
+      },
+      "peak_rss_bytes": {
+        "median": 69554176.0,
+        "min": 57602048.0,
+        "max": 70975488.0,
+        "samples": [
+          66949120.0,
+          69554176.0,
+          70975488.0,
+          70053888.0,
+          57602048.0
+        ]
+      },
+      "syscalls": null
+    },
+    {
+      "scenario": "s5",
+      "variant": "B",
+      "scale": 8,
+      "jobs": 8,
+      "buffsize": 100000,
+      "size_mode": "apparent-size",
+      "generated_files": 819216,
+      "indexed_files": 819216,
+      "apparent_bytes": 870306085376,
+      "reps": 5,
+      "warmup_discarded": 1,
+      "wall_s": {
+        "median": 0.89,
+        "min": 0.81,
+        "max": 0.95,
+        "samples": [
+          0.92,
+          0.81,
+          0.87,
+          0.95,
+          0.89
+        ]
+      },
+      "files_per_sec": {
+        "median": 920467.4157,
+        "min": 862332.6316,
+        "max": 1011377.7778,
+        "samples": [
+          890452.1739,
+          1011377.7778,
+          941627.5862,
+          862332.6316,
+          920467.4157
+        ]
+      },
+      "peak_rss_bytes": {
+        "median": 88604672.0,
+        "min": 83742720.0,
+        "max": 95424512.0,
+        "samples": [
+          89567232.0,
+          88604672.0,
+          95424512.0,
+          83742720.0,
+          86163456.0
+        ]
+      },
+      "syscalls": null
+    }
+  ],
+  "notes": [
+    "The working tree was dirty at capture, but no build input (src/, Cargo.toml, Cargo.lock, rust-toolchain.toml) was modified, so the measured binary is the build of the recorded commit.",
+    "Every median here comes from a SINGLE invocation. Two invocations of the same binary have been observed to differ by up to ~20% on the reference host, so comparing medians across two documents cannot resolve a small change. Use --compare-bin, which interleaves both binaries inside one invocation and reports paired per-rep deltas \u2014 see 'The noise floor' in scenarios.md.",
+    "Syscall counts not collected (pass --syscalls on Linux to collect them).",
+    "Warm-cache numbers on a local filesystem. A networked metadata server (Lustre MDS, GPFS metanode) is the dominant cost at real scale \u2014 see HPC-PROTOCOL.md."
+  ],
+  "compare": {
+    "delta_sign": "positive paired_delta_pct means variant A finished faster than variant B",
+    "interleaved": "each timed rep ran both binaries against the same tree, alternating which went first by rep parity",
+    "variant_a": {
+      "binary": {
+        "path": "/gpfs/gibbs/project/support/rdb9/repos/xdu-mine/RUNS/bin/1ecf35b/xdu",
+        "bytes": 14491200,
+        "mtime": "2026-12-02T18:34:32+00:00"
+      },
+      "git_commit": "315b180f8a4b25951077cce9ea7e0daf5fa4c4c9",
+      "measures_recorded_commit": true
+    },
+    "variant_b": {
+      "binary": {
+        "path": "/gpfs/gibbs/project/support/rdb9/repos/xdu-mine/RUNS/bin/c6e3089/xdu",
+        "bytes": 14435680,
+        "mtime": "2026-12-01T16:32:07+00:00"
+      },
+      "worktree": null,
+      "git_commit": null,
+      "measures_recorded_commit": null
+    }
+  },
+  "comparisons": [
+    {
+      "scenario": "s5",
+      "jobs": 1,
+      "a_median_s": 1.75,
+      "b_median_s": 1.72,
+      "paired_delta_pct": {
+        "median": -2.3529,
+        "samples": [
+          -2.907,
+          -3.4884,
+          -2.3392,
+          -1.1628,
+          -2.3529
+        ],
+        "a_faster_reps": 0,
+        "reps": 5
+      },
+      "peak_rss_delta_pct": 4.4716
+    },
+    {
+      "scenario": "s5",
+      "jobs": 4,
+      "a_median_s": 0.67,
+      "b_median_s": 0.66,
+      "paired_delta_pct": {
+        "median": 0.0,
+        "samples": [
+          0.0,
+          0.0,
+          -1.5152,
+          -1.5152,
+          1.5152
+        ],
+        "a_faster_reps": 1,
+        "reps": 5
+      },
+      "peak_rss_delta_pct": 29.8207
+    },
+    {
+      "scenario": "s5",
+      "jobs": 8,
+      "a_median_s": 0.85,
+      "b_median_s": 0.89,
+      "paired_delta_pct": {
+        "median": 3.3708,
+        "samples": [
+          4.3478,
+          -3.7037,
+          2.2989,
+          11.5789,
+          3.3708
+        ],
+        "a_faster_reps": 4,
+        "reps": 5
+      },
+      "peak_rss_delta_pct": 21.5006
+    }
+  ]
+}

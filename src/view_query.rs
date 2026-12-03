@@ -19,7 +19,11 @@ use crate::diff::{
     DiffSide, DiffUnit, diff_as_index_sql, diff_units, discover_index_root, union_hidden,
 };
 use crate::layout::{readable_partitions, top_level_key_sql};
-use crate::{IndexLocator, QueryFilters, ROOT_PARTITION, SortMode, parquet_source, sql_quote};
+use crate::summary::{Source, SummarySource};
+use crate::{
+    IndexLocator, QueryFilters, ROOT_PARTITION, SortMode, index_glob, index_glob_s3,
+    parquet_source, sql_quote,
+};
 
 /// One row of a view: a partition, a directory, or a file.
 ///
@@ -147,6 +151,24 @@ impl Relation {
             params,
             compare: false,
             bind_prefix: matches!(index, IndexLocator::S3(_)),
+        }
+    }
+
+    /// The files of one partition key, its glob bound on either transport. A key below the
+    /// top level is a directory name any user who can write there chooses, so unlike a
+    /// top-level name it never reaches the statement as text. A key holding a glob
+    /// metacharacter never gets here: `summary_source` refuses its summary path, and the S3
+    /// writer refuses the partition.
+    pub fn partition_bound(index: &IndexLocator, key: &str) -> Relation {
+        let glob = match index {
+            IndexLocator::Local(path) => index_glob(path, Some(key)),
+            IndexLocator::S3(locator) => index_glob_s3(locator, Some(key)),
+        };
+        Relation {
+            from: "read_parquet(?, hive_partitioning = false)".to_string(),
+            params: vec![glob],
+            compare: false,
+            bind_prefix: true,
         }
     }
 
@@ -416,6 +438,201 @@ pub fn directory_in(
         entries.push(read_stats(row, 2, component, path, is_dir)?);
     }
     Ok(entries)
+}
+
+// The views from directory summaries. Each directory entry is a `GROUP BY` over the summary
+// rows of that directory, which merges the rows several partitions wrote for it; the
+// aggregates mirror `INDEX_AGGREGATES` over the summary's columns, so an entry reads exactly as
+// the file-row statement would give it.
+
+/// `INDEX_AGGREGATES` over summary-shaped rows: `size` and `files` summed, the newest times,
+/// and uid and gid ranges collapsed to one owner or -1.
+const SUMMARY_AGGREGATES: &str = "
+                SUM(size) as total_size,
+                SUM(files) as file_count,
+                MAX(atime) as latest_atime,
+                MAX(mtime) as latest_mtime,
+                MAX(ctime) as latest_ctime,
+                CASE WHEN MIN(min_uid) = MAX(max_uid) THEN MIN(min_uid) ELSE -1 END as min_uid,
+                CASE WHEN MIN(min_gid) = MAX(max_gid) THEN MIN(min_gid) ELSE -1 END as min_gid,
+                MIN(min_mode) as min_mode,
+                SUM(size) as total_size_old,
+                SUM(files) as files_old,
+                0 as changed,
+                0 as size_delta";
+
+/// A summary row's columns under the names `SUMMARY_AGGREGATES` reads.
+const SUMMARY_ROW: &str = "bytes AS size, files, newest_atime AS atime, newest_mtime AS mtime, \
+     newest_ctime AS ctime, min_uid, max_uid, min_gid, max_gid, min_mode";
+
+/// The statement listing every top-level partition but `__root__` from the summaries: each
+/// partition's root row, its whole total, grouped under the top-level partition it is listed
+/// under, as `partitions_in_sql` groups the file rows. The depth is an integer, so it is
+/// written into the text.
+pub fn partitions_from_summary_sql(
+    s: &SummarySource,
+    sort_mode: SortMode,
+) -> (String, Vec<String>) {
+    let sql = format!(
+        r#"
+            SELECT partition, {SUMMARY_AGGREGATES}
+            FROM (
+                SELECT {key} AS partition, {SUMMARY_ROW}
+                FROM {from}
+                WHERE depth = {depth}
+            )
+            WHERE partition IS NOT NULL AND partition != '' AND partition != '{ROOT_PARTITION}'
+            GROUP BY partition
+            ORDER BY {order}
+            "#,
+        key = s.top_level_key_sql(),
+        from = s.from,
+        depth = s.root_depth,
+        order = sort_mode.to_partition_order_by(),
+    );
+    (sql, s.params.clone())
+}
+
+/// Every top-level directory, from the summaries, in `sort_mode`'s order.
+pub fn partitions_from_summary(
+    conn: &Connection,
+    s: &SummarySource,
+    sort_mode: SortMode,
+) -> Result<Vec<DirEntry>> {
+    let (sql, params) = partitions_from_summary_sql(s, sort_mode);
+    let mut entries = Vec::new();
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(&params))?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        entries.push(read_stats(row, 1, name.clone(), name, true)?);
+    }
+    Ok(entries)
+}
+
+/// The statement listing the entries directly under `dir`: its subdirectories from the
+/// summary rows one level below it, and the files lying in it from `files`, the file rows
+/// of the partition that holds them. Both prefixes are bound.
+pub fn directory_from_summary_sql(
+    s: &SummarySource,
+    files: &Relation,
+    dir: &str,
+    sort_mode: SortMode,
+) -> (String, Vec<String>) {
+    let prefix = format!("{}/", dir);
+    // The component starts after the prefix; substr counts characters.
+    let prefix_len = prefix.chars().count();
+    let depth = dir.split('/').filter(|c| !c.is_empty()).count() + 1;
+    let mut params = s.params.clone();
+    params.push(prefix.clone());
+    params.extend(files.params.iter().cloned());
+    params.push(prefix);
+    let sql = format!(
+        r#"
+            WITH components AS (
+                SELECT substr(path, {prefix_len} + 1) AS component, true AS is_dir, {SUMMARY_ROW}
+                FROM {summaries}
+                WHERE depth = {depth} AND starts_with(path, ?)
+                UNION ALL
+                SELECT substr(path, {prefix_len} + 1) AS component, false AS is_dir,
+                    size, 1 AS files, atime, mtime, ctime, uid, uid, gid, gid, mode
+                FROM {files}
+                WHERE starts_with(path, ?)
+                    AND position('/' IN substr(path, {prefix_len} + 1)) = 0
+            )
+            SELECT
+                component,
+                bool_or(is_dir) as is_dir,
+                {SUMMARY_AGGREGATES}
+            FROM components
+            WHERE component != '' AND component IS NOT NULL
+            GROUP BY component
+            ORDER BY {order_by}
+            "#,
+        summaries = s.from,
+        files = files.from,
+        order_by = sort_mode.to_order_by(sort_mode == SortMode::Name),
+    );
+    (sql, params)
+}
+
+/// The entries directly under `dir`, subdirectories from the summaries.
+pub fn directory_from_summary(
+    conn: &Connection,
+    s: &SummarySource,
+    files: &Relation,
+    dir: &str,
+    sort_mode: SortMode,
+) -> Result<Vec<DirEntry>> {
+    let (sql, params) = directory_from_summary_sql(s, files, dir, sort_mode);
+    let mut entries = Vec::new();
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(&params))?;
+    while let Some(row) = rows.next()? {
+        let component: String = row.get(0)?;
+        let is_dir: bool = row.get(1)?;
+        let path = format!("{}/{}", dir, component);
+        entries.push(read_stats(row, 2, component, path, is_dir)?);
+    }
+    Ok(entries)
+}
+
+/// The top-level list (without `__root__`'s files), from the summaries when `summaries` is
+/// given and no condition narrows the view, else from the file rows. A summary statement that
+/// fails is answered from the file rows.
+pub fn partitions_routed(
+    conn: &Connection,
+    index: &IndexLocator,
+    summaries: Option<&SummarySource>,
+    conditions: &[String],
+    sort_mode: SortMode,
+) -> Result<(Vec<DirEntry>, Source)> {
+    if let Some(s) = summaries
+        && conditions.is_empty()
+        && let Ok(entries) = partitions_from_summary(conn, s, sort_mode)
+    {
+        return Ok((entries, Source::Summary));
+    }
+    let rel = Relation::index_partitions(index);
+    Ok((
+        partitions_in(conn, &rel, conditions, sort_mode)?,
+        Source::Rows,
+    ))
+}
+
+/// The entries directly under `dir` in `rel`, the files of `partition`, routed as
+/// `partitions_routed` routes. The summaries read are `partition`'s, the scope `rel` reads:
+/// under an unsplit top level, `__root__`'s summary holds rows below a split point's parent
+/// that the file rows of `partition` do not count. The files lying in `dir` are read from its
+/// owning partition alone when the summaries name one, and never from a comparison's relation.
+#[allow(clippy::too_many_arguments)]
+pub fn directory_routed(
+    conn: &Connection,
+    index: &IndexLocator,
+    summaries: Option<&SummarySource>,
+    partition: &str,
+    rel: &Relation,
+    dir: &str,
+    conditions: &[String],
+    sort_mode: SortMode,
+) -> Result<(Vec<DirEntry>, Source)> {
+    if let Some(s) = summaries.and_then(|s| s.scoped(partition))
+        && conditions.is_empty()
+        && !rel.compare
+    {
+        let s = &s;
+        let files = match s.owning_partition(dir) {
+            Some(key) => Relation::partition_bound(index, key),
+            None => rel.clone(),
+        };
+        if let Ok(entries) = directory_from_summary(conn, s, &files, dir, sort_mode) {
+            return Ok((entries, Source::Summary));
+        }
+    }
+    Ok((
+        directory_in(conn, rel, dir, conditions, sort_mode)?,
+        Source::Rows,
+    ))
 }
 
 // The index views by index and filters: each the `_in` function over `Relation::index`.

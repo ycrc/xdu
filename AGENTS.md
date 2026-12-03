@@ -228,7 +228,7 @@ assume `nightly` — use the pinned toolchain.
 cargo build --release                                   # all bins (bundled DuckDB C++ is the slow part)
 cargo test                                              # lib unit tests + tests/ integration
 cargo test --test rm_tests                              # one integration file
-XDU_TEST_EXTENSION_DIR=target/test-ext sh tests/s3-wire.sh "" 56   # S3 wire tier (see Testing)
+XDU_TEST_EXTENSION_DIR=target/test-ext sh tests/s3-wire.sh "" 61   # S3 wire tier (see Testing)
 XDU_TEST_XFS_DIR=/dev/shm/xdu-xfs sh tests/xfs-wire.sh "" 3   # cross-filesystem tier (see Testing)
 cargo clippy --all-targets --all-features -- -D warnings   # lint gate (must be clean)
 cargo fmt --all -- --check                              # format gate
@@ -350,6 +350,9 @@ src/
                  # the memory limit (XDU_MEMORY_LIMIT, else 80% of the least cgroup limit up the
                  # hierarchy), XDU_THREADS, and the spill directory (XDU_TEMP_DIR, else $TMPDIR,
                  # else /tmp; never DuckDB's default of .tmp in the working directory)
+  summary.rs     # directory summaries: DirRollup (per-directory totals as a partition's files
+                 # stream in, held as a tree of names), summary_schema and encode_summary for
+                 # <partition>/.xdu-dirs; rows are partial totals readers merge by path
   s3.rs          # IndexLocator (classified on the OsStr), the ONE credential resolver (S3Settings)
                  # both directions use, and S3Sink: the crawler's S3 destination (object_store on
                  # ring, PUT/LIST/DELETE, partition-name refusal)
@@ -364,6 +367,9 @@ src/
                  # glob bound), per-partition sums, marker Status, the optional row scan, rendering
   report.rs      # xdu-report's four statements (extension, owner, age bucket, cold directories)
                  # and Table, which renders one report as text, CSV or JSON
+  du.rs          # xdu-du's statements (DuIndex: total, top level, paths), each answered from the
+                 # directory summaries when allowed and from the file rows otherwise; Source
+                 # records which, for tests
   diff.rs        # index comparison SQL shared by xdu-diff and xdu-view --compare: DiffSide,
                  # DiffUnit, diff_units, discover_index_root
   bin/xdu.rs     # indexer: shared-rayon-pool concurrent walk, driver threads, thread::scope error
@@ -510,7 +516,9 @@ pinned `httpfs`, with the glob a bound parameter (`lib::parquet_source`); `xdu-r
   indistinguishable from a complete index. So the marker is **cleared once pre-flight has passed** and
   the crawl is about to write, and **written only on the success path** — its presence attests to the
   whole run. Body is `key=value` lines (`xdu`, `completed_at`, `files`, `bytes`, `vanished`,
-  `errors`, `lossy_paths`, `format`), so an `--allow-errors` run still records how much it skipped;
+  `errors`, `lossy_paths`, `format`, and `dir_summary=1` with `summary_root` when every
+  partition's directory summary is current), so an `--allow-errors` run still records how much it
+  skipped;
   `format` carries the run-level index format version (`INDEX_FORMAT_VERSION`, `lib.rs`). On a local
   index all three readers call `lib::index_version_error` before `lib::index_completion_warning`; on
   an `s3://` index `xdu-find` and `xdu-view` read the marker once with
@@ -541,6 +549,41 @@ pinned `httpfs`, with the glob a bound parameter (`lib::parquet_source`); `xdu-r
   single PUT is all-or-nothing, and nothing is staged on local disk), and finalize is a LIST of the
   partition and a DELETE of **every** higher-numbered chunk, past gaps. Either way this is
   **per-file** atomic, **not** per-partition atomic — see invariants.
+- **Directory summaries** (`summary.rs`): `PartitionBuffer` feeds each file to a
+  `summary::DirRollup` and, after `finalize_partition`, `encode_summary` gives the sink
+  `<partition>/.xdu-dirs` through `IndexSink::put_summary`: one row per directory holding the
+  partition's files or above one, up to the crawl root, with recursive counts, bytes, time bounds,
+  uid/gid ranges and least mode. Rows are partial totals that readers merge with `GROUP BY path`,
+  so a directory spanning partitions needs no cross-driver merge. Locally it is written as
+  `.xdu-dirs.partial`, given the chunks' access and renamed; a partition with no files has its
+  summary removed, and `remove_stale_partition` removes it with the chunks. The name does not end
+  in `.parquet`, so no chunk glob reads it. The marker carries `dir_summary=1` only after a full
+  run, or a `--partition` run whose previous marker carried it with a `summary_root` naming this
+  run's crawl root (`IndexSink::marker_claims_summaries`, read before the clear), so an older
+  xdu's run, or a `--partition` run from another root, withdraws the claim until the next full
+  run: the summaries it rewrote reach a different root than the rest. A
+  nested split point named `.xdu-dirs` or `.xdu-dirs.partial` is refused by `resolve_split_points`.
+  The rollup holds ~160 B per directory of the partition being written (measured on 2.8M
+  directories). `S3Sink` PUTs `.xdu-dirs` at its final key, DELETEs it for an emptied partition,
+  and for a `--partition` run HEADs and GETs the marker (capped) before the clear. Readers:
+  `open_index_marked` returns whether the marker the gates read claims summaries, and
+  `summary::summary_source` builds `read_parquet([?, …])` with one bound path per readable
+  partition in scope, or `None` (the file rows) when any lacks a summary or a path holds a glob
+  metacharacter; `summary_source_s3` lists chunks and summaries with two bound `glob(?)`s, binds
+  each summary URL, and takes the crawl root from the shallowest summary row, since an `s3://`
+  index has no manifest. `xdu-du` (`du::DuIndex`) answers from it, falling back per statement on any
+  error and per `PATH` when no row names it. `xdu-view` routes each listing through
+  `view_query::partitions_routed`/`directory_routed`: summaries only with no condition and no
+  comparison, chosen per query since filters change in the TUI; a directory's own files still
+  come from the file rows of its owning partition (`SummarySource::owning_partition`), read
+  through `Relation::partition_bound` with the glob bound on both transports: a nested key is a
+  directory name any user who can write there chooses, unlike a top-level name. A
+  top-level line groups each partition's root row by the partition's top-level key
+  (`SummarySource::top_level_key_sql`), as the file rows group by theirs, never the rows one
+  level below the root: when a top-level directory is not a split point, `__root__` is walked to
+  full depth and its summary holds rows for directories the file rows count under `__root__`. A
+  directory listing reads only the summaries of the partition browsed (`SummarySource::scoped`),
+  the scope its file rows have.
 - **Query:** `xdu-find`/`xdu-view`/`xdu-rm` open an in-memory DuckDB, glob the index, and apply a
   `QueryFilters` WHERE clause. `xdu-view` is a read-only TUI; `xdu-rm` unlinks the matched files.
   `xdu-cp` and `xdu-mv` select through `select::select` (one statement, the glob bound, `ORDER BY

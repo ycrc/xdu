@@ -68,6 +68,11 @@ and `xdu-mv`) ·
   DELETE of **every** higher-numbered chunk, past gaps (only a foreign edit makes a gap, and a
   re-run must leave no stale chunk). Nothing of the index is written to local disk on this path:
   no `.partial`, no staging, no cache.
+- A partition's directory summary (`<partition>/.xdu-dirs`, `summary.rs`) is published after
+  its chunks are final, by the same `.partial` and same-directory rename, and before the marker;
+  a partition with no files has it removed, and `remove_stale_partition` removes it with the
+  chunks, or a summary glob would still count a removed partition's files. Its name must never
+  end in `.parquet`, or every chunk glob would read it as a chunk.
 - **Known limitation:** finalize is per-file, **not** per-partition atomic — a reader during finalize
   can see a mix of new and old chunks, and a crash mid-finalize leaves the partition inconsistent. Do
   **not** index a partition concurrently with purging it; document this rather than pretending
@@ -93,7 +98,11 @@ ordering is load-bearing:
   **Written only on the success path**, after every partition finalized. Never write it on a failure
   path, and never move the clear earlier than the last check that can still reject the run.
 - Body is `key=value` lines (`xdu`, `completed_at`, `files`, `bytes`, `vanished`, `errors`,
-  `lossy_paths`, `format`), so an `--allow-errors` run still records how much it skipped. `format`
+  `lossy_paths`, `format`, and `dir_summary=1` with `summary_root`), so an `--allow-errors` run
+  still records how much it skipped. `dir_summary=1` is written only after a full run, or a
+  `--partition` run whose previous marker, read before the clear, carried it with a `summary_root`
+  naming this run's crawl root: a summary a run did not rewrite is current only if the run before
+  it said so, from the same root. `format`
   carries the run-level index format version (`INDEX_FORMAT_VERSION`); it is what the readers'
   version gate checks.
 - All three readers call `lib::index_version_error` before `lib::index_completion_warning` on a local
@@ -145,6 +154,9 @@ ordering is load-bearing:
   - Both directions matter: readers' `**/*.parquet` glob never mistakes the marker *for* a chunk
     (it is a dotfile), and this guard is what stops a partition being written *over* the marker. When
     reviewing a diff that adds a reserved on-disk name, ask both questions.
+- Inside a partition directory `.xdu-dirs` and `.xdu-dirs.partial` are the summary's, so
+  `layout::resolve_split_points` refuses a nested split point of either name before the marker
+  is cleared.
 - Chunk ids are zero-padded sequential; readers glob `**/*.parquet`, which includes the partitions
   nested below a scope. A nested index stamps format 3 in its marker (`NESTED_INDEX_FORMAT_VERSION`);
   a flat one stays 2, and readers accept both. `_xdu.json` (the manifest) is the third reserved name.
@@ -220,6 +232,18 @@ ordering is load-bearing:
   included, and the wire test `find_prefix_with_a_quote_matches_local` holds the S3 rule with a
   `'` in the prefix. Any new reader statement over an S3 index takes its source from
   `parquet_source` on the same terms.
+- A directory-summary read binds every summary path: `summary::summary_source` writes
+  `read_parquet([?, …], hive_partitioning = false, filename = true)` with one value per readable
+  partition, and returns `None`, sending the reader to the file rows, for a path holding a glob
+  metacharacter, since `read_parquet` expands each value as a glob. The local raw-glob exception
+  does not extend to it. `summary::tests::summary_source_binds_every_path` holds it. Nor does it
+  extend to the files a summary listing reads beside the summaries: the owning partition's key
+  can be a nested directory name, so `view_query::Relation::partition_bound` binds its glob on
+  both transports, and `view_tests::summary_view_binds_a_nested_partition_key` holds it with a
+  name that would close the string literal.
+  `summary::summary_source_s3` binds the same way: two `glob(?)` listings and one bound URL per
+  summary; the wire tests `du_prefix_with_a_quote_matches_local` and
+  `view_summary_listings_match_local_for_every_sort` hold it over S3.
 - `xdu-view`'s statements live in `lib::view_query`, each built by a pure `*_sql` function. They
   take their source from `parquet_source` too, and the S3 arm also binds the directory prefix a
   listing matches with `path LIKE ?`; the local arm keeps the prefix in a `LIKE` literal, as

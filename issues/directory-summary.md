@@ -1,5 +1,5 @@
 ---
-status: unshaped
+status: shaped on feature/directory-summary (2026-12-02) — see spec/directory-summary/GOAL.md
 kind: feature
 appetite: big
 ---

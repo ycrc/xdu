@@ -52,6 +52,12 @@ Files directly in the top-level directory go to `index/__root__/`. The index als
 `.xdu-complete`, the run's completion marker, and `_xdu.json`, which records the crawl root and the
 split settings.
 
+Each partition also holds `.xdu-dirs`, a directory summary: one row per directory with its file
+count, bytes and newest times, written with the chunks. `xdu-du` and an unfiltered `xdu-view` read
+it instead of every file row below a directory; filtered queries read the file rows, and both give
+the same answer. A crawl holds about 160 bytes per directory of the partition it is writing until
+that partition's summary is written.
+
 ### Nested Partitions
 
 When one top-level directory is much larger than the others, it can be split further. Each *split

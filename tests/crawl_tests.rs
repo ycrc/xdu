@@ -1778,3 +1778,156 @@ fn test_mirror_permissions_with_nested_partitions() {
     assert_eq!(mode_of(&ix("g1")), 0o710);
     assert_eq!(mode_of(&ix("g1/u1")), 0o700);
 }
+
+// ---- directory summaries ------------------------------------------------------------------
+
+fn summary_tree(source: &std::path::Path) {
+    for (rel, size) in [
+        ("loose.txt", 10),
+        ("alice/a.txt", 100),
+        ("alice/sub/b.txt", 200),
+        ("alice/sub/deeper/c.txt", 300),
+        ("bob/d.txt", 400),
+        ("bob/only/dirs/e.txt", 500),
+    ] {
+        create_test_file(&source.join(rel), size).unwrap();
+    }
+}
+
+fn marker_of(index: &std::path::Path) -> String {
+    fs::read_to_string(index.join(COMPLETION_MARKER)).unwrap()
+}
+
+#[test]
+fn test_summary_written_per_partition_and_matches_the_chunks() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    let index = tmp.path().join("index");
+    summary_tree(&source);
+    let (err, ok) = xdu_into(&source, &index, &[]);
+    assert!(ok, "{err}");
+    for part in ["alice", "bob", "__root__"] {
+        assert!(index.join(part).join(".xdu-dirs").is_file(), "{part}");
+    }
+    assert_eq!(count_partials(&index), 0);
+    common::assert_summaries_match_chunks(&index, &source);
+    let root = source.canonicalize().unwrap().to_string_lossy().to_string();
+    let totals = common::summary_totals(&index);
+    // The crawl root sums every partition's row; a directory holding only a directory has one.
+    assert_eq!(totals[&root][1], 6);
+    assert_eq!(totals[&root][2], 1510);
+    assert_eq!(totals[&format!("{root}/bob/only")][1], 1);
+    assert!(marker_of(&index).contains("\ndir_summary=1\n"));
+    // A summary is never read as a chunk.
+    assert_eq!(find_count(&index, &[]), 6);
+}
+
+#[test]
+fn test_summary_follows_a_rerun_and_goes_with_its_partition() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    let index = tmp.path().join("index");
+    summary_tree(&source);
+    assert!(xdu_into(&source, &index, &[]).1);
+
+    // Fewer files: the summary is rewritten with the chunks.
+    fs::remove_file(source.join("alice/sub/deeper/c.txt")).unwrap();
+    // A partition whose directory is gone: its summary goes with its chunks.
+    fs::remove_dir_all(source.join("bob")).unwrap();
+    let (err, ok) = xdu_into(&source, &index, &[]);
+    assert!(ok, "{err}");
+    assert!(!index.join("bob").exists(), "bob's index directory remains");
+    common::assert_summaries_match_chunks(&index, &source);
+
+    // A partition left with no files keeps no summary.
+    fs::remove_file(source.join("alice/a.txt")).unwrap();
+    fs::remove_file(source.join("alice/sub/b.txt")).unwrap();
+    let (err, ok) = xdu_into(&source, &index, &[]);
+    assert!(ok, "{err}");
+    assert!(!index.join("alice/.xdu-dirs").exists());
+    assert_eq!(count_chunks(&index, "alice"), 0);
+    common::assert_summaries_match_chunks(&index, &source);
+}
+
+/// The marker claims summaries after a full run, and after a --partition run only when the
+/// marker it replaces did: an older xdu's run writes none, and its partitions' summaries may
+/// be stale.
+#[test]
+fn test_summary_marker_key_needs_every_partition_current() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    let index = tmp.path().join("index");
+    summary_tree(&source);
+    assert!(xdu_into(&source, &index, &[]).1);
+    assert!(marker_of(&index).contains("dir_summary=1"));
+
+    let (err, ok) = xdu_into(&source, &index, &["-p", "alice"]);
+    assert!(ok, "{err}");
+    assert!(marker_of(&index).contains("dir_summary=1"));
+    let root = source.canonicalize().unwrap();
+    assert!(
+        marker_of(&index).contains(&format!("\nsummary_root={}\n", root.display())),
+        "{}",
+        marker_of(&index)
+    );
+
+    // A --partition run from another root rewrites alice's summary, whose rows reach that
+    // root, while bob's still reach the first: the claim is withdrawn.
+    let other = tmp.path().join("other");
+    create_test_file(&other.join("alice/z.txt"), 4).unwrap();
+    let (err, ok) = xdu_into(&other, &index, &["-p", "alice"]);
+    assert!(ok, "{err}");
+    assert!(!marker_of(&index).contains("dir_summary"));
+    let (err, ok) = xdu_into(&source, &index, &[]);
+    assert!(ok, "{err}");
+    assert!(marker_of(&index).contains("dir_summary=1"));
+
+    // An older xdu's marker, without the key.
+    let older: String = marker_of(&index)
+        .lines()
+        .filter(|l| !l.starts_with("dir_summary="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(index.join(COMPLETION_MARKER), older).unwrap();
+    let (err, ok) = xdu_into(&source, &index, &["-p", "alice"]);
+    assert!(ok, "{err}");
+    assert!(!marker_of(&index).contains("dir_summary"));
+
+    let (err, ok) = xdu_into(&source, &index, &[]);
+    assert!(ok, "{err}");
+    assert!(marker_of(&index).contains("dir_summary=1"));
+}
+
+/// Under --mirror-permissions a summary takes its chunks' owner, group and mode, so the
+/// partition directory decides who reads either.
+#[test]
+fn test_summary_takes_the_chunks_access_when_mirrored() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    let index = tmp.path().join("index");
+    access_tree(&source);
+    let (err, ok) = run_xdu_umask(
+        0o027,
+        &[
+            "--apparent-size",
+            "--mirror-permissions=chown",
+            "--admin-group",
+            "none",
+            "-o",
+            index.to_str().unwrap(),
+            source.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "{err}");
+    for part in ["a", "b", "c", "p", "__root__"] {
+        let chunk = fs::metadata(index.join(part).join("000000.parquet")).unwrap();
+        let summary = fs::metadata(index.join(part).join(".xdu-dirs")).unwrap();
+        assert_eq!(summary.mode() & 0o7777, chunk.mode() & 0o7777, "{part}");
+        assert_eq!(
+            (summary.uid(), summary.gid()),
+            (chunk.uid(), chunk.gid()),
+            "{part}"
+        );
+    }
+}

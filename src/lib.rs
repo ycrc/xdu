@@ -4,6 +4,7 @@ pub mod atomic_fs;
 pub mod cli;
 pub mod crawl;
 pub mod diff;
+pub mod du;
 pub mod engine;
 pub mod inspect;
 pub mod layout;
@@ -12,6 +13,7 @@ pub mod relocate;
 pub mod report;
 pub mod s3;
 pub mod select;
+pub mod summary;
 pub mod view_query;
 
 pub use s3::{IndexLocator, S3Locator, S3Settings};
@@ -167,6 +169,55 @@ pub fn completion_marker_format(body: &str) -> Option<u32> {
     None
 }
 
+/// The marker key a run writes when every partition of the index carries a directory summary
+/// written with its current chunks (`summary::SUMMARY_FILE`).
+pub const MARKER_DIR_SUMMARY: &str = "dir_summary";
+
+/// Whether a completion marker body claims directory summaries: the first `dir_summary` key,
+/// set to `1`. Absent, as in every marker an older xdu writes, it claims nothing, so a run by
+/// an xdu that does not maintain summaries withdraws the claim.
+pub fn completion_marker_summaries(body: &str) -> bool {
+    for line in body.lines() {
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == MARKER_DIR_SUMMARY
+        {
+            return value.trim() == "1";
+        }
+    }
+    false
+}
+
+/// The marker key naming the crawl root the claimed summaries were written from. A
+/// `--partition` run from another root rewrites only its own partitions' summaries, whose
+/// rows then reach a different root than the rest, so the claim carries the root it holds for.
+pub const MARKER_SUMMARY_ROOT: &str = "summary_root";
+
+/// The marker lines claiming directory summaries written from `root`, or none when the root
+/// cannot be one marker value (not UTF-8, or holding a line break): a claim without its root
+/// is withdrawn by the next `--partition` run, never wrongly kept.
+pub fn summary_claim_lines(root: &Path) -> String {
+    match root.to_str() {
+        Some(r) if !r.contains(['\n', '\r']) => {
+            format!("{MARKER_DIR_SUMMARY}=1\n{MARKER_SUMMARY_ROOT}={r}\n")
+        }
+        _ => format!("{MARKER_DIR_SUMMARY}=1\n"),
+    }
+}
+
+/// Whether a `--partition` run from `root` may keep the summary claim of the marker it
+/// replaces: the marker claims summaries and names exactly that root.
+pub fn completion_marker_summaries_from(body: &str, root: &Path) -> bool {
+    let Some(root) = root.to_str() else {
+        return false;
+    };
+    let named = body.lines().find_map(|line| {
+        line.split_once('=')
+            .filter(|(key, _)| key.trim() == MARKER_SUMMARY_ROOT)
+            .map(|(_, value)| value.strip_suffix('\r').unwrap_or(value))
+    });
+    completion_marker_summaries(body) && named == Some(root)
+}
+
 /// The part of an index glob below the index root: `<partition>/**/*.parquet`, or
 /// `**/*.parquet` for every partition. Both transports share it, so the layout is written once.
 ///
@@ -237,6 +288,18 @@ pub fn parquet_source(
 /// so a missing extension or credential is the first thing an operator hears about; a local
 /// path is canonicalized and loads no extension.
 pub fn open_index(raw: &Path) -> anyhow::Result<(IndexLocator, duckdb::Connection)> {
+    let (index, conn, _) = open_index_marked(raw)?;
+    Ok((index, conn))
+}
+
+/// `open_index`, also saying whether the marker that passed the gates claims directory
+/// summaries (`completion_marker_summaries`). The marker is the one the gates read, so a
+/// reader never trusts summaries from a marker it did not check.
+pub fn open_index_marked(raw: &Path) -> anyhow::Result<(IndexLocator, duckdb::Connection, bool)> {
+    let claims = |marker: &MarkerRead| match marker {
+        MarkerRead::Body(body) => completion_marker_summaries(body),
+        _ => false,
+    };
     match IndexLocator::parse(raw.as_os_str())? {
         IndexLocator::S3(locator) => {
             let settings = S3Settings::resolve(&s3::ProcessEnv)?;
@@ -249,20 +312,26 @@ pub fn open_index(raw: &Path) -> anyhow::Result<(IndexLocator, duckdb::Connectio
             if let Some(warning) = marker_completion_warning(&marker, &shown) {
                 eprintln!("{}", warning);
             }
-            Ok((IndexLocator::S3(locator), conn))
+            let summaries = claims(&marker);
+            Ok((IndexLocator::S3(locator), conn, summaries))
         }
         IndexLocator::Local(_) => {
             let index_path = raw.canonicalize().map_err(|e| {
                 anyhow::anyhow!("Index directory not found: {}: {e}", raw.display())
             })?;
-            if let Some(error) = index_version_error(&index_path) {
+            // One read for both gates and the summary claim, so the claim comes from the
+            // marker the gates checked.
+            let marker = read_completion_marker(&index_path);
+            let shown = index_path.display().to_string();
+            if let Some(error) = marker_version_error(&marker, &shown) {
                 anyhow::bail!(error);
             }
-            if let Some(warning) = index_completion_warning(&index_path) {
+            if let Some(warning) = marker_completion_warning(&marker, &shown) {
                 eprintln!("{}", warning);
             }
+            let summaries = claims(&marker);
             let conn = engine::open_connection()?;
-            Ok((IndexLocator::Local(index_path), conn))
+            Ok((IndexLocator::Local(index_path), conn, summaries))
         }
     }
 }
@@ -2469,6 +2538,59 @@ mod tests {
 
         // The first key trimming to `errors` decides the answer.
         assert_eq!(completion_marker_errors("errors=1\nerrors=9\n"), Some(1));
+    }
+
+    #[test]
+    fn test_completion_marker_summaries_needs_the_key_set_to_one() {
+        assert!(completion_marker_summaries(
+            "xdu=0.6.0\nformat=2\ndir_summary=1\n"
+        ));
+        assert!(completion_marker_summaries("dir_summary= 1 \r\n"));
+        // An older xdu's marker has no key, so it claims nothing.
+        assert!(!completion_marker_summaries("xdu=0.6.0\nformat=2\n"));
+        assert!(!completion_marker_summaries(""));
+        assert!(!completion_marker_summaries("dir_summary=0\n"));
+        assert!(!completion_marker_summaries("dir_summary=yes\n"));
+        // The first key decides, as for every other marker key.
+        assert!(!completion_marker_summaries(
+            "dir_summary=0\ndir_summary=1\n"
+        ));
+    }
+
+    #[test]
+    fn test_summary_claim_holds_only_for_its_root() {
+        let root = Path::new("/data/r A");
+        let claim = summary_claim_lines(root);
+        assert_eq!(claim, "dir_summary=1\nsummary_root=/data/r A\n");
+        let body = format!("xdu=0\nformat=2\n{claim}");
+        assert!(completion_marker_summaries(&body));
+        assert!(completion_marker_summaries_from(&body, root));
+        assert!(completion_marker_summaries_from(
+            &body.replace('\n', "\r\n"),
+            root
+        ));
+        assert!(!completion_marker_summaries_from(
+            &body,
+            Path::new("/data/rB")
+        ));
+        assert!(!completion_marker_summaries_from(
+            &body,
+            Path::new("/data/r")
+        ));
+        // A claim without its root, or a root without the claim, holds for no run.
+        assert!(!completion_marker_summaries_from("dir_summary=1\n", root));
+        assert!(!completion_marker_summaries_from(
+            "dir_summary=0\nsummary_root=/data/r A\n",
+            root
+        ));
+        // A root no marker line can hold is not written, so its claim never carries over.
+        let odd = Path::new("/data/a\nsummary_root=/data/r A");
+        assert_eq!(summary_claim_lines(odd), "dir_summary=1\n");
+        use std::os::unix::ffi::OsStrExt;
+        let lossy = Path::new(std::ffi::OsStr::from_bytes(b"/data/\xff"));
+        assert_eq!(summary_claim_lines(lossy), "dir_summary=1\n");
+        let body = format!("dir_summary=1\nsummary_root={}\n", lossy.to_string_lossy());
+        assert!(!completion_marker_summaries_from(&body, lossy));
     }
 
     #[test]

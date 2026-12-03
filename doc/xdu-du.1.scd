@@ -19,6 +19,15 @@ With _PATH_ arguments it prints the total of the files at or below each one.
 Sizes are those the index recorded: disk usage, or apparent sizes when the
 index was built with *--apparent-size*.
 
+Totals come from the directory summaries *xdu*(1) writes beside each
+partition's chunks, one row per directory, when the index's completion marker
+says every partition's summary is current and every partition in scope has
+one; a directory total is then a lookup rather than a scan of every file below
+it. Otherwise, and for a _PATH_ no summary names, such as a file or a directory
+above the crawl root, *xdu-du* reads the file rows; the two give the same
+answer. An index in S3 finds its summaries with one listing and its crawl root
+from them.
+
 A partition directory the reader cannot open, such as one restricted to
 another group, is left out of every answer, and a note on standard error counts
 the directories left out. A *-u* naming one is an error.

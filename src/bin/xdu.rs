@@ -30,7 +30,7 @@ use xdu::s3::{IndexLocator, ProcessEnv, S3Settings, S3Sink};
 use xdu::{
     INDEX_FORMAT_VERSION, LogLevel, NESTED_INDEX_FORMAT_VERSION, ROOT_PARTITION, SizeMode,
     format_bytes, format_count, format_log_record, format_partition_progress, format_speed,
-    get_schema, parse_size, resolve_group,
+    get_schema, parse_size, resolve_group, summary_claim_lines,
 };
 
 /// Crawl a directory tree using concurrent per-partition walks with a shared thread pool.
@@ -202,6 +202,9 @@ fn crawl(
     )));
 
     let num_drivers = jobs.min(num_items).max(1);
+    // The crawl root as every stored path begins, where each directory summary stops.
+    let root = top_dir.to_string_lossy().to_string();
+    let root = root.as_str();
 
     std::thread::scope(|s| -> Result<()> {
         let handles: Vec<_> = (0..num_drivers)
@@ -320,6 +323,7 @@ fn crawl(
                                 Arc::clone(&sink),
                                 buffsize,
                                 schema.clone(),
+                                root,
                             );
 
                             let mut last_bar_update = Instant::now();
@@ -943,6 +947,12 @@ fn run(is_tty: bool) -> Result<()> {
     // which reaches the bucket with the credentials, while any existing marker is still in
     // place. A local directory was created above and needs nothing more.
     sink.preflight()?;
+    // The marker claims directory summaries only when every partition has one written with
+    // its current chunks from this root: after a full run, or after a --partition run over an
+    // index whose previous marker could already say so for the same root. Read now, before
+    // the crawl clears that marker.
+    let summaries = sink.writes_summaries()
+        && (partition_filter.is_none() || sink.marker_claims_summaries(&top_dir)?);
 
     let stats = crawl(
         &top_dir,
@@ -1071,11 +1081,11 @@ fn run(is_tty: bool) -> Result<()> {
     } else {
         INDEX_FORMAT_VERSION
     };
-    sink.write_marker(&completion_marker_contents_for(
-        &stats,
-        completed_at,
-        format,
-    ))?;
+    let mut marker = completion_marker_contents_for(&stats, completed_at, format);
+    if summaries {
+        marker.push_str(&summary_claim_lines(&top_dir));
+    }
+    sink.write_marker(&marker)?;
 
     // The run is attested; say so on the record. The `Completed` summary above already
     // carried the counts, but only this line names the marker — without it a script

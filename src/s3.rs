@@ -42,8 +42,9 @@ use object_store::{BackoffConfig, ClientOptions, ObjectStore, ObjectStoreExt, Re
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::{PemObject, SectionKind};
 
-use crate::COMPLETION_MARKER;
 use crate::crawl::{IndexSink, TopEntry, chunk_final_name};
+use crate::summary::SUMMARY_FILE;
+use crate::{COMPLETION_MARKER, MARKER_READ_LIMIT};
 
 /// The scheme that marks an index argument as an S3 locator. Lowercase only: `S3://x` is a
 /// relative local path, as it always was.
@@ -1385,6 +1386,10 @@ impl S3Sink {
         self.key(None, COMPLETION_MARKER)
     }
 
+    fn summary_key(&self, partition: &str) -> ObjectPath {
+        self.key(Some(partition), SUMMARY_FILE)
+    }
+
     fn prefix_path(&self) -> Option<ObjectPath> {
         let prefix = self.locator.prefix();
         (!prefix.is_empty()).then(|| ObjectPath::from_iter(prefix.split('/')))
@@ -1618,6 +1623,53 @@ impl IndexSink for S3Sink {
             .block_on(self.store.put(&self.marker_key(), body.into()))
             .map(|_| ())
             .map_err(|e| self.request_error("writing the completion marker", e))
+    }
+
+    fn writes_summaries(&self) -> bool {
+        true
+    }
+
+    /// One HEAD for the marker's size, then its GET when it is under `MARKER_READ_LIMIT`, as a
+    /// reader reads it. Run before the clear; a missing or oversized marker claims nothing.
+    fn marker_claims_summaries(&self, root: &Path) -> Result<bool> {
+        let key = self.marker_key();
+        let meta = match self.runtime.block_on(self.store.head(&key)) {
+            Ok(meta) => meta,
+            Err(object_store::Error::NotFound { .. }) => return Ok(false),
+            Err(err) => return Err(self.request_error("reading the completion marker", err)),
+        };
+        if meta.size > MARKER_READ_LIMIT {
+            return Ok(false);
+        }
+        let body = self
+            .runtime
+            .block_on(async { self.store.get(&key).await?.bytes().await });
+        match body {
+            Ok(body) => Ok(crate::completion_marker_summaries_from(
+                &String::from_utf8_lossy(&body),
+                root,
+            )),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(err) => Err(self.request_error("reading the completion marker", err)),
+        }
+    }
+
+    /// One PUT at the summary's final key, after the partition's chunks are written and
+    /// pruned; a single PUT is all or nothing. A partition with no files has its summary
+    /// deleted.
+    fn put_summary(&self, partition: &str, bytes: Option<Vec<u8>>) -> Result<()> {
+        let key = self.summary_key(partition);
+        match bytes {
+            Some(bytes) => self
+                .runtime
+                .block_on(self.store.put(&key, bytes::Bytes::from(bytes).into()))
+                .map(|_| ())
+                .map_err(|e| self.request_error(&format!("writing summary {key}"), e)),
+            None => match self.runtime.block_on(self.store.delete(&key)) {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+                Err(e) => Err(self.request_error(&format!("removing stale summary {key}"), e)),
+            },
+        }
     }
 
     fn marker_location(&self) -> String {
@@ -2713,6 +2765,52 @@ s3 =
             assert!(err.contains("cannot be written as given"), "{raw}: {err}");
         }
         S3Sink::with_store(store, &s3("s3://bucket/it's/idx")).unwrap();
+    }
+
+    #[test]
+    fn the_sink_writes_and_removes_summaries_and_reads_the_marker_claim() {
+        let (sink, store) = memory_sink("s3://bucket/idx");
+        assert!(sink.writes_summaries());
+        let root = Path::new("/data/r");
+        // No marker claims nothing.
+        assert!(!sink.marker_claims_summaries(root).unwrap());
+        sink.write_marker("xdu=0\nformat=2\n").unwrap();
+        assert!(!sink.marker_claims_summaries(root).unwrap());
+        sink.write_marker(&format!(
+            "xdu=0\nformat=2\n{}",
+            crate::summary_claim_lines(root)
+        ))
+        .unwrap();
+        assert!(sink.marker_claims_summaries(root).unwrap());
+        // The claim holds for the root it names, not for a run from another.
+        assert!(!sink.marker_claims_summaries(Path::new("/data/q")).unwrap());
+        // A marker over the read limit is never fetched, and claims nothing.
+        let big = format!(
+            "{}{}",
+            crate::summary_claim_lines(root),
+            "x".repeat(MARKER_READ_LIMIT as usize)
+        );
+        sink.write_marker(&big).unwrap();
+        assert!(!sink.marker_claims_summaries(root).unwrap());
+
+        sink.put_chunk("alice", 0, b"chunk".to_vec()).unwrap();
+        sink.put_summary("alice", Some(b"summary".to_vec()))
+            .unwrap();
+        assert_eq!(sink.finalize_partition("alice", 1).unwrap(), 0);
+        let keys = stored_keys(&sink, &store);
+        assert!(
+            keys.contains(&"idx/alice/.xdu-dirs".to_string()),
+            "{keys:?}"
+        );
+        // The chunk prune leaves the summary alone; an emptied partition loses it.
+        assert!(keys.contains(&"idx/alice/000000.parquet".to_string()));
+        sink.finalize_partition("alice", 0).unwrap();
+        sink.put_summary("alice", None).unwrap();
+        sink.put_summary("bob", None).unwrap();
+        assert_eq!(
+            stored_keys(&sink, &store),
+            vec!["idx/.xdu-complete".to_string()]
+        );
     }
 
     #[test]

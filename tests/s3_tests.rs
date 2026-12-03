@@ -1467,6 +1467,14 @@ fn relative_files(dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
+/// The files of a local index an S3 build of the same tree also writes: all but `_xdu.json`,
+/// since the manifest records split settings an `s3://` index never has.
+fn index_keys(dir: &Path) -> BTreeSet<String> {
+    let mut keys = relative_files(dir);
+    keys.remove(xdu::layout::MANIFEST_FILE);
+    keys
+}
+
 /// Every row of the chunks in `dir`, all eight columns, sorted by path.
 fn partition_rows(dir: &Path) -> Vec<IndexRow> {
     let conn = xdu::engine::open_connection().unwrap();
@@ -1583,7 +1591,7 @@ fn write_round_trip_matches_a_local_run() {
     );
 
     // The same objects at the same relative keys, the loose-file partition included.
-    let files = relative_files(&local);
+    let files = index_keys(&local);
     assert_eq!(s3.keys(WRITE_PREFIX), files);
     assert!(
         files.iter().any(|k| k.starts_with("__root__/")),
@@ -1777,13 +1785,16 @@ fn write_rerun_with_fewer_files_leaves_no_stale_chunk() {
     }
 
     let keys = s3.keys(WRITE_PREFIX);
-    assert_eq!(keys, relative_files(&local));
+    assert_eq!(keys, index_keys(&local));
     let expected: BTreeSet<String> = [
         COMPLETION_MARKER,
         "__root__/000000.parquet",
+        "__root__/.xdu-dirs",
         "alice/000000.parquet",
+        "alice/.xdu-dirs",
         "bob/000000.parquet",
         "bob/000001.parquet",
+        "bob/.xdu-dirs",
     ]
     .iter()
     .map(|k| k.to_string())
@@ -2322,7 +2333,9 @@ fn write_absent_prefix_or_bucket_root_starts_a_new_index() {
     let expected: BTreeSet<String> = [
         COMPLETION_MARKER,
         "__root__/000000.parquet",
+        "__root__/.xdu-dirs",
         "alice/000000.parquet",
+        "alice/.xdu-dirs",
     ]
     .iter()
     .map(|k| k.to_string())
@@ -2562,7 +2575,7 @@ fn view_partition_list_matches_local_for_every_sort() {
         compared += parity.compare(&["alice", "bob"], &[], &QueryFilters::new(), sort_mode);
     }
     // Two partitions and 250 loose files, every sort.
-    assert_eq!(compared, 7 * (2 + 250));
+    assert_eq!(compared, SortMode::ALL.len() * (2 + 250));
     parity.finish();
 }
 
@@ -2827,7 +2840,10 @@ fn view_key_value_names_read_as_bare_names() {
     // The partition, then each directory's entries in both views: size=0 holds alice, bob,
     // big.bin and 250 loose files; alice holds a and b; b holds c; a, c and bob hold 400, 300
     // and 450 files.
-    assert_eq!(compared, 7 * (1 + 2 * (253 + 2 + 400 + 1 + 300 + 450)));
+    assert_eq!(
+        compared,
+        SortMode::ALL.len() * (1 + 2 * (253 + 2 + 400 + 1 + 300 + 450))
+    );
     for filters in view_filter_sets() {
         for sort_mode in [SortMode::Name, SortMode::AgeAsc] {
             let n = parity.compare(&["size=0"], &dirs, &filters, sort_mode);
@@ -3633,5 +3649,228 @@ fn tls_a_leaf_naming_the_host_only_in_its_cn_is_refused_by_xdu_alone() {
         hermetic.assert_left_empty();
     }
     s3.assert_no_whole_parquet_get();
+    s3.assert_proxy_clean();
+}
+
+// ---- directory summaries over S3 ----------------------------------------------------------
+
+/// The proxied GETs of a summary key under `prefix`.
+fn summary_gets(s3: &TestS3, prefix: &str) -> usize {
+    s3.requests()
+        .iter()
+        .filter(|r| {
+            r.method == "GET"
+                && r.key().starts_with(&format!("{prefix}/"))
+                && r.key().ends_with("/.xdu-dirs")
+        })
+        .count()
+}
+
+/// A local index of `varied_source_tree` and its copy under `prefix`, with the crawl root.
+fn seeded_summary_index(prefix: &str) -> (TestS3, TempDir, PathBuf, String) {
+    let s3 = TestS3::start();
+    let work = TempDir::new().unwrap();
+    let source = work.path().join("source");
+    let index = work.path().join("index");
+    varied_source_tree(&source);
+    build_index(&source, &index);
+    assert!(
+        fs::read_to_string(index.join(COMPLETION_MARKER))
+            .unwrap()
+            .contains("dir_summary=1")
+    );
+    s3.seed_index(&index, prefix);
+    let root = source.canonicalize().unwrap().to_string_lossy().to_string();
+    (s3, work, index, root)
+}
+
+/// Every `xdu-du` mode over S3 prints what it prints locally, answered from the summaries.
+fn assert_du_matches_local(prefix: &str) {
+    let (s3, _work, index, root) = seeded_summary_index(prefix);
+    let hermetic = Hermetic::new();
+    let alice = format!("{root}/alice");
+    let file = run(hermetic
+        .command("xdu-find")
+        .arg("-i")
+        .arg(&index)
+        .args(["-u", "bob", "-l", "1", "-f", "path"]))
+    .0
+    .trim()
+    .to_string();
+    assert!(!file.is_empty());
+    let modes: Vec<Vec<&str>> = vec![
+        vec!["-s"],
+        vec!["-c"],
+        vec!["-c", root.as_str(), alice.as_str(), file.as_str(), "/"],
+        vec!["-u", "alice", "-s"],
+        vec!["-u", "alice", alice.as_str()],
+    ];
+    for args in &modes {
+        let (local, err, ok) = run(hermetic.command("xdu-du").arg("-i").arg(&index).args(args));
+        assert!(ok, "local xdu-du {args:?}: {err}");
+        assert!(!local.trim().is_empty(), "{args:?}");
+        let before = summary_gets(&s3, prefix);
+        let (remote, err, ok) = run(s3
+            .du_command(&hermetic)
+            .args(["-i", &s3.url(prefix)])
+            .args(args));
+        assert!(ok, "S3 xdu-du {args:?}: {err}");
+        assert_eq!(local, remote, "xdu-du {args:?}");
+        assert!(
+            summary_gets(&s3, prefix) > before,
+            "xdu-du {args:?} over S3 read no summary"
+        );
+    }
+    assert_clean(&s3, &hermetic);
+}
+
+#[test]
+#[ignore = "needs the pinned httpfs; set XDU_TEST_EXTENSION_DIR and run with --include-ignored (CI does)"]
+fn du_every_mode_matches_local_from_the_summaries() {
+    assert_du_matches_local(PREFIX);
+}
+
+#[test]
+#[ignore = "needs the pinned httpfs; set XDU_TEST_EXTENSION_DIR and run with --include-ignored (CI does)"]
+fn du_prefix_with_a_quote_matches_local() {
+    assert_du_matches_local("it's/idx");
+}
+
+/// A marker without the summary key sends xdu-du over S3 to the file rows: the same lines,
+/// and no summary is fetched.
+#[test]
+#[ignore = "needs the pinned httpfs; set XDU_TEST_EXTENSION_DIR and run with --include-ignored (CI does)"]
+fn du_without_the_marker_key_reads_the_file_rows() {
+    let (s3, _work, index, _) = seeded_summary_index(PREFIX);
+    let marker = fs::read_to_string(index.join(COMPLETION_MARKER)).unwrap();
+    s3.seed_object(
+        &marker_key(PREFIX),
+        marker.replace("dir_summary=1\n", "").as_bytes(),
+    );
+    let hermetic = Hermetic::new();
+    let (local, err, ok) = run(hermetic.command("xdu-du").arg("-i").arg(&index).arg("-c"));
+    assert!(ok, "{err}");
+    let (remote, err, ok) = run(s3.du_command(&hermetic).args(["-i", &s3.url(PREFIX), "-c"]));
+    assert!(ok, "{err}");
+    assert_eq!(local, remote);
+    assert_eq!(summary_gets(&s3, PREFIX), 0, "a summary was fetched");
+    assert_clean(&s3, &hermetic);
+}
+
+/// xdu-view's routed listings over S3, from the summaries, equal the local file-row listings
+/// for every sort, every directory of the `alice` subtree, and `bob`.
+#[test]
+#[ignore = "needs the pinned httpfs; set XDU_TEST_EXTENSION_DIR and run with --include-ignored (CI does)"]
+fn view_summary_listings_match_local_for_every_sort() {
+    use xdu::summary::{Source, summary_source_s3};
+    use xdu::view_query::Relation;
+    let parity = ViewParity::new(PREFIX);
+    let IndexLocator::S3(ref locator) = parity.remote else {
+        unreachable!()
+    };
+    let s = summary_source_s3(&parity.remote_conn, locator, None).expect("summaries over S3");
+    let dirs = parity.dirs();
+    let mut compared = 0;
+    for sort_mode in SortMode::ALL.into_iter().filter(|m| !m.is_compare_only()) {
+        let want = view_query::partitions(
+            &parity.local_conn,
+            &parity.local,
+            &QueryFilters::new(),
+            sort_mode,
+        )
+        .unwrap();
+        let (got, source) = view_query::partitions_routed(
+            &parity.remote_conn,
+            &parity.remote,
+            Some(&s),
+            &[],
+            sort_mode,
+        )
+        .unwrap();
+        assert_eq!(source, Source::Summary);
+        compared += assert_same_view("partitions", Some(sort_mode), &want, &got);
+        for (partition, dir) in &dirs {
+            let want = view_query::list_directory(
+                &parity.local_conn,
+                &parity.local,
+                partition,
+                dir,
+                &QueryFilters::new(),
+                sort_mode,
+            )
+            .unwrap();
+            let rel = Relation::index(&parity.remote, Some(partition));
+            let (got, source) = view_query::directory_routed(
+                &parity.remote_conn,
+                &parity.remote,
+                Some(&s),
+                partition,
+                &rel,
+                dir,
+                &[],
+                sort_mode,
+            )
+            .unwrap();
+            assert_eq!(source, Source::Summary, "{dir}");
+            compared += assert_same_view(dir, Some(sort_mode), &want, &got);
+        }
+    }
+    assert!(compared > 0);
+    assert!(summary_gets(&parity.s3, PREFIX) > 0);
+    parity.finish();
+}
+
+/// An S3 build puts each partition's summary beside its chunks and claims them in the marker;
+/// a --partition run reads the marker before clearing it and keeps the claim.
+#[test]
+#[ignore = "needs the pinned httpfs; set XDU_TEST_EXTENSION_DIR and run with --include-ignored (CI does)"]
+fn write_summaries_go_up_with_the_chunks_and_the_marker_claims_them() {
+    let s3 = TestS3::start();
+    let work = TempDir::new().unwrap();
+    let source = work.path().join("source");
+    small_tree(&source, &[("", 5), ("alice", 130), ("bob", 70)]);
+    let hermetic = Hermetic::new();
+    let (_, err, ok) =
+        run(s3
+            .write_command(&hermetic)
+            .args(xdu_args(&source, &s3.url(WRITE_PREFIX), "1")));
+    assert!(ok, "the S3 build failed: {err}");
+    let keys = s3.keys(WRITE_PREFIX);
+    for part in ["alice", "bob", "__root__"] {
+        assert!(keys.contains(&format!("{part}/.xdu-dirs")), "{keys:?}");
+    }
+    let marker = String::from_utf8(s3.object(&marker_key(WRITE_PREFIX))).unwrap();
+    assert!(marker.contains("dir_summary=1"), "{marker}");
+    // Every summary PUT precedes the marker PUT.
+    let requests = s3.requests();
+    let marker_put = requests
+        .iter()
+        .rposition(|r| r.method == "PUT" && r.key() == marker_key(WRITE_PREFIX))
+        .unwrap();
+    let summary_puts: Vec<usize> = (0..requests.len())
+        .filter(|&i| requests[i].method == "PUT" && requests[i].key().ends_with("/.xdu-dirs"))
+        .collect();
+    assert_eq!(summary_puts.len(), 3, "{requests:#?}");
+    assert!(summary_puts.iter().all(|&i| i < marker_put));
+
+    let seen = requests.len();
+    let (_, err, ok) = run(s3
+        .write_command(&hermetic)
+        .args(xdu_args(&source, &s3.url(WRITE_PREFIX), "1"))
+        .args(["-p", "alice"]));
+    assert!(ok, "the --partition run failed: {err}");
+    let requests = s3.requests();
+    let clear = (seen..requests.len())
+        .find(|&i| requests[i].method == "DELETE" && requests[i].key() == marker_key(WRITE_PREFIX))
+        .unwrap();
+    assert!(
+        (seen..clear)
+            .any(|i| requests[i].method == "GET" && requests[i].key() == marker_key(WRITE_PREFIX)),
+        "the marker was not read before the clear: {:#?}",
+        &requests[seen..]
+    );
+    let marker = String::from_utf8(s3.object(&marker_key(WRITE_PREFIX))).unwrap();
+    assert!(marker.contains("dir_summary=1"), "{marker}");
+    hermetic.assert_left_empty();
     s3.assert_proxy_clean();
 }

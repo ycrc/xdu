@@ -2,11 +2,12 @@ use std::io::{self, Write};
 
 use anyhow::Result;
 use clap::Parser;
-use duckdb::params_from_iter;
 
 use xdu::cli::XduDuArgs;
-use xdu::layout::{Manifest, RootedPath, top_level_key_sql};
-use xdu::{IndexLocator, format_bytes, open_index, parquet_source};
+use xdu::du::DuIndex;
+use xdu::layout::{Manifest, RootedPath};
+use xdu::summary::{summary_source, summary_source_s3};
+use xdu::{IndexLocator, format_bytes, open_index_marked};
 
 fn fmt_size(bytes: i64, human: bool) -> String {
     if human {
@@ -18,60 +19,44 @@ fn fmt_size(bytes: i64, human: bool) -> String {
 
 fn main() -> Result<()> {
     let args = XduDuArgs::parse();
-    let (index, conn) = open_index(&args.index)?;
-    if let IndexLocator::Local(ref path) = index {
-        xdu::note_unreadable(path, args.partition.as_deref())?;
-    }
+    let (index, conn, claims_summaries) = open_index_marked(&args.index)?;
+    let readable = match index {
+        IndexLocator::Local(ref path) => {
+            Some(xdu::note_unreadable(path, args.partition.as_deref())?)
+        }
+        _ => None,
+    };
     // Only a local index has a manifest naming its crawl root; an S3 index's paths are read
     // as given.
     let manifest = match index {
         IndexLocator::Local(ref path) => Manifest::load(path)?,
         _ => None,
     };
-    let source = |filename: bool| parquet_source(&index, args.partition.as_deref(), filename);
-
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    let mut grand_total: i64 = 0;
-
-    if args.paths.is_empty() && args.summarize {
-        let (from, params) = source(false);
-        let sql = format!("SELECT COALESCE(SUM(size), 0)::BIGINT FROM {from}");
-        let total: i64 = conn.query_row(&sql, params_from_iter(&params), |r| r.get(0))?;
-        grand_total = total;
-        writeln!(out, "{}\t.", fmt_size(total, args.human_readable))?;
-    } else if args.paths.is_empty() {
-        // One line per top-level directory, nested partitions folded in.
-        let (from, params) = source(true);
-        let sql = format!(
-            "SELECT {} AS partition, COALESCE(SUM(size), 0)::BIGINT AS total_size \
-             FROM {from} \
-             GROUP BY partition \
-             HAVING partition IS NOT NULL AND partition != '' \
-             ORDER BY partition",
-            top_level_key_sql(&index)
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query(params_from_iter(&params))?;
-        while let Some(row) = rows.next()? {
-            let partition: String = row.get(0)?;
-            let size: i64 = row.get(1)?;
-            grand_total += size;
-            writeln!(
-                out,
-                "{}\t{}",
-                fmt_size(size, args.human_readable),
-                partition
-            )?;
+    // Summaries answer only when the marker vouches for every partition's, and the reader can
+    // name each partition in its scope; otherwise the file rows do.
+    let summaries = match (&index, &readable, &manifest) {
+        _ if !claims_summaries => None,
+        (IndexLocator::Local(path), Some(readable), Some(m)) => {
+            summary_source(path, &readable.partitions, &m.root)
         }
+        (IndexLocator::S3(locator), _, _) => {
+            summary_source_s3(&conn, locator, args.partition.as_deref())
+        }
+        _ => None,
+    };
+    let du = DuIndex {
+        conn: &conn,
+        index: &index,
+        partition: args.partition.as_deref(),
+        summaries: summaries.as_ref(),
+    };
+
+    let lines = if args.paths.is_empty() && args.summarize {
+        vec![du.total()?]
+    } else if args.paths.is_empty() {
+        du.top_level()?
     } else {
-        // The prefix is bound, never written into the text: a path may hold a quote, and
-        // `LIKE` would read `%` and `_` in it as wildcards.
-        let (from, source_params) = source(false);
-        let sql = format!(
-            "SELECT COALESCE(SUM(size), 0)::BIGINT FROM {from} \
-             WHERE path = ? OR starts_with(path, ?)"
-        );
+        let mut paths = Vec::with_capacity(args.paths.len());
         for path in &args.paths {
             let shown = match path.trim_end_matches('/') {
                 "" => "/",
@@ -90,23 +75,25 @@ fn main() -> Result<()> {
                     RootedPath::Inside => {}
                 }
             }
-            let below = if stored == "/" {
-                stored.clone()
-            } else {
-                format!("{stored}/")
-            };
-            let mut params = source_params.clone();
-            params.push(stored);
-            params.push(below);
-            let size: i64 = conn.query_row(&sql, params_from_iter(&params), |r| r.get(0))?;
-            grand_total += size;
-            writeln!(out, "{}\t{}", fmt_size(size, args.human_readable), shown)?;
+            paths.push((shown.to_string(), stored));
         }
-    }
+        du.paths(&paths)?
+    };
 
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut grand_total: i64 = 0;
+    for line in &lines {
+        grand_total += line.size;
+        writeln!(
+            out,
+            "{}\t{}",
+            fmt_size(line.size, args.human_readable),
+            line.label
+        )?;
+    }
     if args.total {
         writeln!(out, "{}\ttotal", fmt_size(grand_total, args.human_readable))?;
     }
-
     Ok(())
 }

@@ -21,11 +21,12 @@ use ratatui::{
 
 use xdu::cli::XduViewArgs;
 use xdu::diff::discover_index_root;
-use xdu::layout::{normalize_partition_arg, readable_partitions, top_level};
+use xdu::layout::{Manifest, normalize_partition_arg, readable_partitions, top_level};
+use xdu::summary::{SummarySource, summary_source, summary_source_s3};
 use xdu::view_query::{self, Compare, DirEntry, Relation};
 use xdu::{
     IndexLocator, QueryFilters, ROOT_PARTITION, SortMode, format_bytes, format_bytes_signed,
-    format_count, glob_to_regex, group_name, open_index, parse_size, user_name,
+    format_count, glob_to_regex, group_name, open_index_marked, parse_size, user_name,
 };
 
 /// Detect file type from magic bytes, shebangs, text content, and extension.
@@ -629,6 +630,10 @@ struct App {
     /// Comparison against an earlier index, if `--compare` was given
     compare: Option<Compare>,
 
+    /// The directory summaries an unfiltered listing reads, when the index's marker vouches
+    /// for every partition's and the reader can open each; `None` reads the file rows.
+    summaries: Option<SummarySource>,
+
     /// Which files to show when comparing
     status_filter: StatusFilter,
 
@@ -704,6 +709,7 @@ impl App {
         index: IndexLocator,
         index_root: Option<String>,
         compare: Option<Compare>,
+        summaries: Option<SummarySource>,
         initial_partition: Option<String>,
         filters: QueryFilters,
         sort_mode: SortMode,
@@ -713,6 +719,7 @@ impl App {
             index,
             index_root,
             compare,
+            summaries,
             status_filter: StatusFilter::default(),
             partition_root: String::new(),
             current_path: String::new(),
@@ -804,12 +811,16 @@ impl App {
     fn query_partition_entries(&self) -> Result<Vec<DirEntry>> {
         let mut entries = match self.compare {
             Some(ref cmp) => cmp.partitions(&self.conn, &self.conditions(), self.sort_mode)?,
-            None => view_query::partitions_in(
-                &self.conn,
-                &Relation::index_partitions(&self.index),
-                &self.conditions(),
-                self.sort_mode,
-            )?,
+            None => {
+                view_query::partitions_routed(
+                    &self.conn,
+                    &self.index,
+                    self.summaries.as_ref(),
+                    &self.conditions(),
+                    self.sort_mode,
+                )?
+                .0
+            }
         };
 
         // Merge individual files from the __root__ partition
@@ -824,9 +835,17 @@ impl App {
     /// Query the entries (subdirectories and files) directly under `path` in a partition.
     fn query_directory_entries(&self, partition: &str, path: &str) -> Result<Vec<DirEntry>> {
         match self.relation(partition)? {
-            Some(rel) => {
-                view_query::directory_in(&self.conn, &rel, path, &self.conditions(), self.sort_mode)
-            }
+            Some(rel) => Ok(view_query::directory_routed(
+                &self.conn,
+                &self.index,
+                self.summaries.as_ref(),
+                partition,
+                &rel,
+                path,
+                &self.conditions(),
+                self.sort_mode,
+            )?
+            .0),
             None => Ok(Vec::new()),
         }
     }
@@ -1817,13 +1836,19 @@ fn main() -> Result<()> {
 
     // Every refusal and warning comes before the terminal is touched, so the diagnostic
     // survives on the terminal instead of being wiped with the alternate screen.
-    let (index, conn) = open_index(&args.index)?;
+    let (index, conn, claims_summaries) = open_index_marked(&args.index)?;
 
     // A local index knows its crawl root, so every partition opens at its top; a comparison
     // needs the root to line files up, and so needs a local index on both sides.
-    let (index_root, compare) = match index {
+    let (index_root, compare, summaries) = match index {
         IndexLocator::Local(ref index_path) => {
             let partitions = xdu::note_unreadable(index_path, None)?.partitions;
+            // Summaries answer only when the marker vouches for every partition's; they cover
+            // the partitions this reader can open, as the file-row glob does.
+            let summaries = match Manifest::load(index_path)? {
+                Some(m) if claims_summaries => summary_source(index_path, &partitions, &m.root),
+                _ => None,
+            };
             if let Some(ref p) = args.partition {
                 readable_partitions(index_path, Some(&normalize_partition_arg(p)))?;
             }
@@ -1849,13 +1874,18 @@ fn main() -> Result<()> {
                 }
                 None => None,
             };
-            (Some(index_root), compare)
+            (Some(index_root), compare, summaries)
         }
-        IndexLocator::S3(_) => {
+        IndexLocator::S3(ref locator) => {
             if args.compare.is_some() {
                 anyhow::bail!("--compare requires a local index");
             }
-            (None, None)
+            let summaries = if claims_summaries {
+                summary_source_s3(&conn, locator, None)
+            } else {
+                None
+            };
+            (None, None, summaries)
         }
     };
 
@@ -1865,6 +1895,7 @@ fn main() -> Result<()> {
         index,
         index_root,
         compare,
+        summaries,
         args.partition,
         filters,
         sort_mode,

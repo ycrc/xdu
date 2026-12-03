@@ -492,3 +492,104 @@ pub fn count_chunks(index: &Path, partition: &str) -> usize {
         .filter(|e| e.file_name().to_string_lossy().ends_with(".parquet"))
         .count()
 }
+
+/// One directory's merged summary values: depth, files, bytes, newest atime, mtime and ctime,
+/// oldest atime, min and max uid, min and max gid, min mode.
+pub type DirTotals = [i64; 12];
+
+/// Every `.xdu-dirs` under the index, merged by path as a reader merges them.
+pub fn summary_totals(index: &Path) -> BTreeMap<String, DirTotals> {
+    let conn = xdu::engine::open_connection().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT path, min(depth), sum(files)::BIGINT, sum(bytes)::BIGINT, max(newest_atime), \
+             max(newest_mtime), max(newest_ctime), min(oldest_atime), min(min_uid), \
+             max(max_uid), min(min_gid), max(max_gid), min(min_mode) \
+             FROM read_parquet(?, hive_partitioning = false) GROUP BY path",
+        )
+        .unwrap();
+    let glob = format!("{}/**/.xdu-dirs", index.display());
+    stmt.query_map([glob], |r| {
+        let mut t = [0i64; 12];
+        for (i, v) in t.iter_mut().enumerate() {
+            *v = r.get(i + 1)?;
+        }
+        Ok((r.get::<_, String>(0)?, t))
+    })
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect()
+}
+
+/// The same totals computed from the chunks' file rows: each file counted in every directory
+/// from its own up to `root`, the crawl root as stored.
+pub fn chunk_totals(index: &Path, root: &str) -> BTreeMap<String, DirTotals> {
+    let conn = xdu::engine::open_connection().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT path, size, uid, gid, mode, atime, mtime, ctime \
+             FROM read_parquet(?, hive_partitioning = false)",
+        )
+        .unwrap();
+    let glob = format!("{}/**/*.parquet", index.display());
+    let rows: Vec<(String, [i64; 7])> = stmt
+        .query_map([glob], |r| {
+            let mut v = [0i64; 7];
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = r.get(i + 1)?;
+            }
+            Ok((r.get::<_, String>(0)?, v))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let mut out: BTreeMap<String, DirTotals> = BTreeMap::new();
+    for (path, [size, uid, gid, mode, atime, mtime, ctime]) in rows {
+        let mut dir = path.as_str();
+        loop {
+            dir = match dir.rfind('/') {
+                Some(0) => "/",
+                Some(i) => &dir[..i],
+                None => panic!("{path} has no directory"),
+            };
+            let depth = dir.split('/').filter(|c| !c.is_empty()).count() as i64;
+            let t = out.entry(dir.to_string()).or_insert([
+                depth,
+                0,
+                0,
+                i64::MIN,
+                i64::MIN,
+                i64::MIN,
+                i64::MAX,
+                i64::MAX,
+                i64::MIN,
+                i64::MAX,
+                i64::MIN,
+                i64::MAX,
+            ]);
+            t[1] += 1;
+            t[2] += size;
+            t[3] = t[3].max(atime);
+            t[4] = t[4].max(mtime);
+            t[5] = t[5].max(ctime);
+            t[6] = t[6].min(atime);
+            t[7] = t[7].min(uid);
+            t[8] = t[8].max(uid);
+            t[9] = t[9].min(gid);
+            t[10] = t[10].max(gid);
+            t[11] = t[11].min(mode);
+            if dir == root || dir == "/" {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The summaries agree with the chunks, and there is something to agree on.
+pub fn assert_summaries_match_chunks(index: &Path, root: &Path) {
+    let root = root.canonicalize().unwrap();
+    let want = chunk_totals(index, &root.to_string_lossy());
+    assert!(!want.is_empty(), "the index holds no files");
+    assert_eq!(summary_totals(index), want);
+}

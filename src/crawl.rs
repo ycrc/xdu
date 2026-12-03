@@ -27,6 +27,7 @@ use parquet::file::properties::WriterProperties;
 use crate::SizeMode;
 use crate::cli::MirrorMode;
 use crate::layout::{SplitPoint, key_depth, key_in_subtree};
+use crate::summary::{DirRollup, SUMMARY_FILE, SUMMARY_PARTIAL, encode_summary};
 
 /// The index-layout names, which readers share — re-exported so crawl-side code reads
 /// in one place.
@@ -148,6 +149,26 @@ pub trait IndexSink: Send + Sync {
 
     /// Write the completion marker. Only ever called on a run's success path.
     fn write_marker(&self, contents: &str) -> Result<()>;
+
+    /// Whether this destination keeps directory summaries. Without them the run neither
+    /// builds one nor lets its marker claim them.
+    fn writes_summaries(&self) -> bool {
+        false
+    }
+
+    /// Whether the marker this run will replace says every partition carries a current
+    /// summary written from `root`. Read before the marker is cleared: a `--partition` run
+    /// rewrites only its own summaries, so it may claim the rest only if the previous run could,
+    /// from the same root.
+    fn marker_claims_summaries(&self, _root: &Path) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Publish `partition`'s directory summary, after its chunks are final, or remove the one
+    /// an earlier run left when this run found no files there (`None`).
+    fn put_summary(&self, _partition: &str, _bytes: Option<Vec<u8>>) -> Result<()> {
+        Ok(())
+    }
 
     /// What the run could not grant that `--mirror-permissions` asked for, one line each.
     fn access_notes(&self) -> Vec<String> {
@@ -754,6 +775,54 @@ impl IndexSink for LocalSink {
         self.apply_file_access(&completion_marker_path(&self.outdir))
     }
 
+    fn writes_summaries(&self) -> bool {
+        true
+    }
+
+    fn marker_claims_summaries(&self, root: &Path) -> Result<bool> {
+        Ok(match crate::read_completion_marker(&self.outdir) {
+            crate::MarkerRead::Body(body) => crate::completion_marker_summaries_from(&body, root),
+            _ => false,
+        })
+    }
+
+    /// Written to `.xdu-dirs.partial` and renamed over `.xdu-dirs` in the same directory, so a
+    /// reader sees the old summary or the new one, never part of either. It takes the chunks'
+    /// access: a mirrored partition directory decides who reads both.
+    fn put_summary(&self, partition: &str, bytes: Option<Vec<u8>>) -> Result<()> {
+        let dir = self.outdir.join(partition);
+        let path = dir.join(SUMMARY_FILE);
+        let partial = dir.join(SUMMARY_PARTIAL);
+        match bytes {
+            Some(bytes) => {
+                fs::write(&partial, bytes)
+                    .with_context(|| format!("Failed to create file: {}", partial.display()))?;
+                self.apply_file_access(&partial)?;
+                fs::rename(&partial, &path).with_context(|| {
+                    format!(
+                        "Failed to rename {} to {}",
+                        partial.display(),
+                        path.display()
+                    )
+                })
+            }
+            None => {
+                for stale in [&path, &partial] {
+                    match fs::remove_file(stale) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("Failed to remove stale summary: {}", stale.display())
+                            });
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn marker_location(&self) -> String {
         completion_marker_path(&self.outdir).display().to_string()
     }
@@ -772,8 +841,9 @@ pub fn is_chunk_file(name: &str) -> bool {
 ///
 /// Only a full run calls this: it alone knows the complete set of split points. Without it a
 /// partition whose directory was deleted, or folded into its parent by a new split spec,
-/// would stay on disk and every reader would count its files twice. Anything that is not a
-/// chunk, and any nested partition below, is left in place.
+/// would stay on disk and every reader would count its files twice. Its directory summary
+/// goes with it, or a summary glob would still count the files. Anything else, and any nested
+/// partition below, is left in place.
 pub fn remove_stale_partition(outdir: &Path, key: &str) -> Result<usize> {
     let dir = outdir.join(key);
     let mut removed = 0;
@@ -781,11 +851,15 @@ pub fn remove_stale_partition(outdir: &Path, key: &str) -> Result<usize> {
         .with_context(|| format!("Failed to read partition dir: {}", dir.display()))?
     {
         let entry = entry?;
-        if entry.file_type()?.is_file() && is_chunk_file(&entry.file_name().to_string_lossy()) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let summary = name == SUMMARY_FILE || name == SUMMARY_PARTIAL;
+        if entry.file_type()?.is_file() && (is_chunk_file(&name) || summary) {
             fs::remove_file(entry.path()).with_context(|| {
                 format!("Failed to remove stale chunk: {}", entry.path().display())
             })?;
-            removed += 1;
+            if !summary {
+                removed += 1;
+            }
         }
     }
     let mut d = dir.as_path();
@@ -1182,19 +1256,26 @@ pub struct PartitionBuffer {
     buffsize: usize,
     chunk_counter: usize,
     schema: Arc<Schema>,
+    /// The partition's directory totals, built as its files arrive; `None` when the sink
+    /// keeps no summaries, or once `finalize` has published them.
+    dirs: Option<DirRollup>,
     /// Track statistics for this partition.
     pub file_count: u64,
     pub byte_count: u64,
 }
 
 impl PartitionBuffer {
+    /// `root` is the crawl root as stored in every path, where the summary's rows stop.
     pub fn new(
         partition: String,
         sink: Arc<dyn IndexSink>,
         buffsize: usize,
         schema: Arc<Schema>,
+        root: &str,
     ) -> Self {
+        let dirs = sink.writes_summaries().then(|| DirRollup::new(root));
         Self {
+            dirs,
             partition,
             sink,
             builders: ChunkBuilders::new(buffsize),
@@ -1225,6 +1306,9 @@ impl PartitionBuffer {
     ) -> Result<()> {
         self.file_count += 1;
         self.byte_count += size as u64;
+        if let Some(ref mut dirs) = self.dirs {
+            dirs.add(path, size, uid, gid, mode, atime, mtime, ctime)?;
+        }
 
         self.builders.path.append_value(path);
         self.builders.size.append_value(size);
@@ -1274,10 +1358,21 @@ impl PartitionBuffer {
         self.sink.put_chunk(&self.partition, chunk_id, bytes)
     }
 
-    /// Finalize every chunk this buffer flushed and prune the stale tail, through the sink.
-    pub fn finalize(&self) -> Result<usize> {
-        self.sink
-            .finalize_partition(&self.partition, self.chunk_counter)
+    /// Finalize every chunk this buffer flushed and prune the stale tail, then publish the
+    /// partition's directory summary, through the sink. The summary follows the chunks, so a
+    /// published summary never describes chunks that are not yet visible.
+    pub fn finalize(&mut self) -> Result<usize> {
+        let pruned = self
+            .sink
+            .finalize_partition(&self.partition, self.chunk_counter)?;
+        if let Some(dirs) = self.dirs.take() {
+            let bytes = match dirs.finish() {
+                Some(rows) => Some(encode_summary(&rows)?),
+                None => None,
+            };
+            self.sink.put_summary(&self.partition, bytes)?;
+        }
+        Ok(pruned)
     }
 }
 
@@ -1553,7 +1648,7 @@ mod tests {
 
     fn local_buffer(outdir: &Path, buffsize: usize) -> PartitionBuffer {
         let sink: Arc<dyn IndexSink> = Arc::new(LocalSink::new(outdir.to_path_buf()));
-        PartitionBuffer::new("part".to_string(), sink, buffsize, get_schema())
+        PartitionBuffer::new("part".to_string(), sink, buffsize, get_schema(), "/")
     }
 
     /// One expected row in schema order: path plus the seven integer columns.

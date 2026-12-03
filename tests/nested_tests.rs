@@ -528,3 +528,66 @@ fn test_compare_lists_more_top_level_directories_than_the_parser_depth() {
     assert_eq!(parts[0].name, "d0007");
     assert_eq!(parts[0].files_delta(), 1);
 }
+
+/// Nested partitions each write their rows and every ancestor's, so `projects` merges the
+/// rows of `projects`, `projects/big` and `projects/big/x` to the chunks' totals.
+#[test]
+fn test_summary_nested_partitions_merge_to_the_chunk_totals() {
+    let tree = make_tree();
+    let index = TempDir::new().unwrap();
+    xdu_ok(
+        tree.path(),
+        index.path(),
+        &["--split", "projects/big,projects/big/x"],
+    );
+    for part in [
+        "alice",
+        "projects",
+        "projects/big",
+        "projects/big/x",
+        "__root__",
+    ] {
+        assert!(
+            index.path().join(part).join(".xdu-dirs").is_file(),
+            "{part}"
+        );
+    }
+    common::assert_summaries_match_chunks(index.path(), tree.path());
+    let root = tree.path().canonicalize().unwrap();
+    let totals = common::summary_totals(index.path());
+    assert_eq!(totals[&format!("{}/projects", root.display())][1], 7);
+    assert_eq!(
+        totals[&root.to_string_lossy().to_string()][1],
+        FILES.len() as i64
+    );
+
+    // A partial run over the nested partitions keeps the merge exact.
+    fs::write(tree.path().join("projects/big/x/new.txt"), b"new").unwrap();
+    xdu_ok(tree.path(), index.path(), &["-p", "projects/big", "-r"]);
+    common::assert_summaries_match_chunks(index.path(), tree.path());
+}
+
+/// A nested split point with the summary's name would be a directory where its parent
+/// partition's summary is written; it is refused before anything is touched.
+#[test]
+fn test_summary_name_is_refused_as_a_nested_split_point() {
+    let tree = make_tree();
+    fs::create_dir_all(tree.path().join("projects/.xdu-dirs")).unwrap();
+    fs::write(tree.path().join("projects/.xdu-dirs/f"), b"f").unwrap();
+    let index = TempDir::new().unwrap();
+    xdu_ok(tree.path(), index.path(), &[]);
+    let marker = fs::read(index.path().join(COMPLETION_MARKER)).unwrap();
+    for split in [
+        &["--split", "projects/.xdu-dirs"][..],
+        &["--split-depth", "2"][..],
+    ] {
+        let out = xdu(tree.path(), index.path(), split);
+        assert!(!out.status.success(), "{split:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("directory summary"), "{err}");
+        assert_eq!(
+            fs::read(index.path().join(COMPLETION_MARKER)).unwrap(),
+            marker
+        );
+    }
+}

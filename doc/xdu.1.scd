@@ -128,7 +128,10 @@ A wildcard never crosses a slash, so projects/big/\* names the children of
 projects/big and nothing deeper; \*\* is rejected. A literal split path must be
 a real directory: *xdu* never follows symlinks, and a path through one is
 rejected with an error naming the link. Quote patterns so the shell does not
-expand them.
+expand them. A split point below the top level named .xdu-dirs, or that name
+with .partial appended, is refused, since its index directory would sit where
+its parent partition's directory summary is written; split at the parent
+instead.
 
 The crawl root, split settings, size mode and skipped snapshot names are saved in
 _OUTDIR_/\_xdu.json. Later runs reuse the split settings, *-p* runs included.
@@ -358,6 +361,23 @@ interrupted run carries no marker, while a run rejected before it writes leaves
 an existing marker intact. Readers glob _OUTDIR_/\*\*/\*.parquet, so the marker
 is never mistaken for a chunk, and its name is reserved as above, so a
 partition is never written over the marker.
+
+Each partition also holds a directory summary, _OUTDIR_/<partition>/.xdu-dirs,
+or the key of that name in an S3 index: one row for each directory holding the
+partition's files, and for each directory above one up to _DIR_, with the
+number of files and bytes at or below it and the newest and oldest of their
+times. A directory spanning several partitions, such as _DIR_ itself, has a row
+in each, and a reader adds them up. The summary is Parquet but its name does
+not end in .parquet, so no reader takes it for a chunk. It is written after the
+partition's chunks, the same way, and removed with them; in S3 a *-p* run reads
+the marker it replaces before removing it. The completion marker
+records dir_summary=1 only when every partition's summary is current: after a
+full run, or after a *-p* run over an index whose marker already said so for
+the same _DIR_, which it records as summary_root. A run
+by an *xdu* that keeps no summaries writes a marker without it, and the next
+full run restores it. While it crawls a partition, *xdu* holds about 160 bytes
+in memory for each directory of it until its summary is written, about 3 GB
+for a partition of 20 million directories.
 
 Paths are stored as UTF-8. A filename containing invalid UTF-8 is stored with
 replacement characters, so that row no longer names a real file: it cannot be

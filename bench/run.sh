@@ -343,7 +343,10 @@ time_one() {
         return 0
     fi
 
-    _wall=$(awk '/^Completed /{ for (i=1;i<=NF;i++) if ($i ~ /^[0-9.]+s$/) { sub(/s$/,"",$i); print $i } }' "$_log" | tail -1)
+    # The non-TTY log prefixes each record with its timestamp and level
+    # (`2026-01-01T00:00:00Z INFO Completed ...`), so the record is found by its word, not
+    # by the start of the line.
+    _wall=$(awk '/(^| )Completed [0-9]/{ for (i=1;i<=NF;i++) if ($i ~ /^[0-9.]+s$/) { sub(/s$/,"",$i); print $i } }' "$_log" | tail -1)
     _rss=$(awk '
         /maximum resident set size/ { print $1; found=1 }
         /Maximum resident set size/ { gsub(/[^0-9]/,"",$NF); print $NF * 1024; found=1 }

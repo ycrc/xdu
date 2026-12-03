@@ -21,6 +21,15 @@ Parquet index built by *xdu*(1). It supports two view modes:
 
 All command-line filters can also be modified interactively.
 
+With no filter set and no comparison, a listing takes its directories' sizes,
+counts, times, owners and modes from the directory summaries *xdu*(1) writes
+beside each partition's chunks, when the index's completion marker says every
+partition's summary is current and every partition has one; the top level of a
+large index then reads only the file rows of the files lying in its root. The
+files lying directly in a directory, and any filtered or compared listing, come
+from the file rows. Both give the same entries. An index in S3 finds its
+summaries with one listing and its crawl root from them.
+
 A partition directory the reader cannot open, such as one restricted to
 another group, is left out of every answer, and a note on standard error counts
 the directories left out. A *-u* naming one is an error.

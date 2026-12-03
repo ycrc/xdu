@@ -220,6 +220,49 @@ it.
 *Horizon: mid-term · Depends on: — · Refs: raised 2026-12-01*
 **Seed:** [`issues/directory-summary.md`](issues/directory-summary.md)
 
+## Directory summaries for the remaining readers
+
+The directory summaries now answer `xdu-du` and unfiltered `xdu-view` listings without scanning
+file rows. `xdu-report cold`, `xdu-diff`'s per-directory deltas, `xdu-view --compare`,
+`xdu-inspect`'s byte totals and `xdu-query --group-by dir(N)` still scan every file below a
+directory for questions the summaries already answer, and over S3 `xdu-view` still scans a
+partition to find where it opens. The intent is to route each through the summaries on the same
+fallback rules, printing what the scan prints.
+
+*Horizon: near-term · Depends on: the directory summary (on this branch) · Refs: —*
+**Seed:** [`issues/directory-summary-readers.md`](issues/directory-summary-readers.md)
+
+## Bound the crawler's summary memory on huge partitions
+
+The crawler holds about 160 bytes per directory of the partition it is writing until that
+partition's summary is sorted and written: 453 MB measured for a 2.8M-directory partition, about
+3.2 GB for the 20M directories the largest partition seen implies. The intent is a fixed ceiling,
+through sorted runs spilled and merged, with the S3 writer's no-local-staging rule kept or its
+exception stated, and a bench shape with millions of directories to measure it.
+
+*Horizon: mid-term · Depends on: the directory summary · Refs: spec/directory-summary P1 and P6*
+**Seed:** [`issues/directory-summary-memory.md`](issues/directory-summary-memory.md)
+
+## A nested split point named like a chunk collides with its parent partition
+
+A nested partition's index directory sits inside its parent's, beside the parent's chunks, so a
+source directory named `000000.parquet` made a split point would occupy a chunk's path. Only
+names at the index root are reserved today; the summary's own names are now refused below it, and
+chunk names should be too.
+
+*Horizon: near-term · Depends on: — · Refs: found while adding the summary's name guard*
+**Seed:** [`issues/nested-split-point-name-collision.md`](issues/nested-split-point-name-collision.md)
+
+## `xdu-du PATH` from summaries drops a file sharing a lossy path with a directory
+
+A non-UTF-8 file name and a non-UTF-8 directory name can collide under lossy conversion into one
+stored path. The file-row scan counts both; the summary route counts only the directory, so
+`xdu-du PATH` prints less from summaries than from the file rows on such a path. The intent is to
+add the file row at exactly that path, or fall back to the file rows when one exists.
+
+*Horizon: near-term · Depends on: the directory summary · Refs: spec/directory-summary review cycle 3*
+**Seed:** [`issues/summary-lossy-path-collision.md`](issues/summary-lossy-path-collision.md)
+
 ## Bulk operations: `xdu-tar` slice archives for backup
 
 Second in the theme, after `xdu-cp` and `xdu-mv`, and built on their select-act engine, on `main`
