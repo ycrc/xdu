@@ -172,9 +172,9 @@ Aggregates
 	The columns to print, in order. Each column's header is its expression.
 
 *--having* '_EXPR_ _FILTER_'
-	Keep only the groups whose aggregate passes the filter, such as
-	'sum(size) ge:1T' or 'max(mtime) older:2y'. Repeatable. Needs grouping or
-	an aggregate; share() cannot be compared.
+	Keep only the groups whose aggregate passes the filter. Repeatable. For
+	example: 'sum(size) ge:1T' or 'max(mtime) older:2y'. Needs grouping or an
+	aggregate; share() cannot be compared.
 
 *--sort* _KEYS_
 	Sort by these keys, each a key or aggregate when grouped; a leading -
