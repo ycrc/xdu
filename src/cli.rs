@@ -672,6 +672,7 @@ pub struct XduMvArgs {
   xdu-report owner -i /index/project --by group
   xdu-report age -i /index/project -u alice --buckets 90,365,1095
   xdu-report cold 730 -i /index/project --max-depth 3
+  xdu-report open -i /index/project -n 0
   xdu-report owner -i /index/project --by user,group -f csv > usage.csv"
 )]
 pub struct XduReportArgs {
@@ -716,6 +717,10 @@ pub enum ReportKind {
         #[arg(long, value_name = "N", default_value_t = 4)]
         max_depth: usize,
     },
+    /// Files any user can read, per top-level directory, largest first: others may read the
+    /// file and search every directory from the crawl root down to it. Needs an index whose
+    /// directory summaries record directory modes
+    Open,
 }
 
 /// The grouping of `xdu-report owner`.

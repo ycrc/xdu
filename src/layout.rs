@@ -734,10 +734,11 @@ fn index_prefix(index: &IndexLocator) -> String {
 /// SQL giving each row's partition key, over a `read_parquet(..., filename=true)` of `index`.
 ///
 /// The key is the chunk's directory relative to the index root. Only the prefix length
-/// reaches the SQL text, so an `s3://` prefix stays a bound value.
+/// reaches the SQL text, so an `s3://` prefix stays a bound value. `(?s)` lets `.` cross a
+/// newline in a partition name, as `PARENT_DIR_REGEX` does in a directory name.
 pub fn partition_key_sql(index: &IndexLocator) -> String {
     format!(
-        r"regexp_extract(substr(filename, {}), '^(.*)/[^/]+\.parquet$', 1)",
+        r"regexp_extract(substr(filename, {}), '(?s)^(.*)/[^/]+\.parquet$', 1)",
         index_prefix(index).chars().count() + 2
     )
 }

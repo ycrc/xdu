@@ -639,6 +639,43 @@ fn summary_view_binds_a_nested_partition_key() {
     assert!(compared >= 13 * 7, "{compared}");
 }
 
+/// A nested partition named with `[` reads its summary and its own files escaped. Beside a
+/// sibling `bo` that the raw name `b[old]` matches as a glob, a listing of `b[old]` read the
+/// sibling's chunks and left out the files lying in it.
+#[test]
+fn summary_view_reads_a_partition_named_with_glob_characters() {
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let tmp = TempDir::new().unwrap();
+    let tree = tmp.path().join("tree");
+    let files: &[(&str, usize)] = &[
+        ("proj/b[old]/f1", 1),
+        ("proj/b[old]/sub/f2", 2),
+        ("proj/bo/fz", 4),
+        ("proj/pf", 8),
+        ("proj/plain/f3", 16),
+    ];
+    write_tree(&tree, files, epoch);
+    let index = tmp.path().join("index");
+    let (_, err, ok) = common::run_xdu(&[
+        "--apparent-size",
+        "--split",
+        "proj/b[old],proj/bo",
+        "-o",
+        index.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+    let index = index.canonicalize().unwrap();
+    let s = summaries_of(&index);
+    assert!(s.partitions.iter().any(|k| k == "proj/b[old]"));
+    let compared = assert_views_match(&IndexLocator::Local(index), &s);
+    // 13 sorts, each listing the top level, proj, and its four directories.
+    assert!(compared >= 13 * 6, "{compared}");
+}
+
 /// Any filter, or a comparison relation, sends a listing to the file rows; so does a summary
 /// that cannot be read, with the same entries.
 #[test]

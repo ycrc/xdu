@@ -36,6 +36,11 @@ pub const SUMMARY_ROW_GROUP_ROWS: usize = 32 * 1024;
 /// at or below the directory; the times are the newest (and, for atime, also the oldest) of
 /// those files; uid and gid are kept as a minimum and a maximum so rows from several
 /// partitions merge to "one owner or mixed" exactly.
+///
+/// `dir_mode` is the directory's own permission bits (`st_mode & 0o7777`), from the crawler's
+/// lstat of it, or `DIR_MODE_UNKNOWN` when no stat reached this row: a directory the walk
+/// returned to after closing it, or one whose stat failed. Every row of a directory that was
+/// stated carries the same value, so readers merge rows with `max(dir_mode)`.
 pub fn summary_schema() -> Arc<Schema> {
     let int = |name: &str| Field::new(name, DataType::Int64, false);
     Arc::new(Schema::new(vec![
@@ -52,8 +57,13 @@ pub fn summary_schema() -> Arc<Schema> {
         int("min_gid"),
         int("max_gid"),
         int("min_mode"),
+        int("dir_mode"),
     ]))
 }
+
+/// `dir_mode` of a row no stat reached. Below every real mode, so `max` over a directory's rows
+/// picks the stated one.
+pub const DIR_MODE_UNKNOWN: i64 = -1;
 
 /// The totals of one directory row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +186,9 @@ pub struct DirRollup {
     name_ends: Vec<u64>,
     parents: Vec<u32>,
     totals: Vec<Totals>,
+    /// Each directory's own mode, kept apart from `totals` because totals fold into the
+    /// parent when a directory closes and a mode must not.
+    modes: Vec<i64>,
     /// The open chain, root first: each directory's id and the length of its path in `cur`.
     open: Vec<(u32, usize)>,
     cur: String,
@@ -195,6 +208,7 @@ impl DirRollup {
             name_ends: vec![0],
             parents: vec![u32::MAX],
             totals: vec![Totals::EMPTY],
+            modes: vec![DIR_MODE_UNKNOWN],
             open: vec![(0, root.len())],
             cur: root.clone(),
             root,
@@ -217,6 +231,33 @@ impl DirRollup {
         let Some(dir) = parent_of(path) else {
             bail!("{path} is not an absolute path");
         };
+        let id = self.open_to(dir, path)?;
+        self.totals[id].add_file(size, uid, gid, mode, atime, mtime, ctime);
+        Ok(())
+    }
+
+    /// Record the own mode of the directory at `path`, the crawl root or a directory below it.
+    ///
+    /// The walk reports a directory before its contents, so the directory is opened here and
+    /// its files then land in the same row. A directory that never receives a file keeps a
+    /// row with no files, which `finish` drops: the summary describes directories holding
+    /// files or above one, whether or not their modes were recorded.
+    pub fn note_dir(&mut self, path: &str, mode: i64) -> Result<()> {
+        let dir = match path.trim_end_matches('/') {
+            "" => "/",
+            d => d,
+        };
+        if !dir.starts_with('/') {
+            bail!("{path} is not an absolute path");
+        }
+        let id = self.open_to(dir, path)?;
+        self.modes[id] = mode;
+        Ok(())
+    }
+
+    /// Close the open directories `dir` is not below, open the ones down to it, and return
+    /// its id. `path` names the entry for errors.
+    fn open_to(&mut self, dir: &str, path: &str) -> Result<usize> {
         loop {
             let len = self.open.last().expect("the root stays open").1;
             if at_or_below(dir, &self.cur[..len]) {
@@ -232,9 +273,7 @@ impl DirRollup {
         for name in below.split('/').filter(|c| !c.is_empty()) {
             self.open_child(name)?;
         }
-        let id = self.open.last().expect("the root stays open").0 as usize;
-        self.totals[id].add_file(size, uid, gid, mode, atime, mtime, ctime);
-        Ok(())
+        Ok(self.open.last().expect("the root stays open").0 as usize)
     }
 
     fn open_child(&mut self, name: &str) -> Result<()> {
@@ -246,6 +285,7 @@ impl DirRollup {
         self.name_ends.push(self.names.len() as u64);
         self.parents.push(parent);
         self.totals.push(Totals::EMPTY);
+        self.modes.push(DIR_MODE_UNKNOWN);
         if !self.cur.ends_with('/') {
             self.cur.push('/');
         }
@@ -268,10 +308,12 @@ impl DirRollup {
             + self.name_ends.capacity() * size_of::<u64>()
             + self.parents.capacity() * size_of::<u32>()
             + self.totals.capacity() * size_of::<Totals>()
+            + self.modes.capacity() * size_of::<i64>()
     }
 
-    /// Close every open directory and order the rows for the file. `None` when no file was
-    /// added, since a partition without files has no summary.
+    /// Close every open directory and order the rows for the file, leaving out directories
+    /// with no file at or below them. `None` when no file was added, since a partition without
+    /// files has no summary.
     pub fn finish(mut self) -> Option<SummaryRows> {
         while self.open.len() > 1 {
             self.close_top();
@@ -286,8 +328,10 @@ impl DirRollup {
             name_ends: self.name_ends,
             parents: self.parents,
             totals: self.totals,
+            modes: self.modes,
         };
-        let order = dirs.preorder(sibling_cmp);
+        let mut order = dirs.preorder(sibling_cmp);
+        order.retain(|&id| dirs.totals(id).files > 0);
         Some(SummaryRows { dirs, order })
     }
 }
@@ -300,6 +344,7 @@ pub struct DirTree {
     name_ends: Vec<u64>,
     parents: Vec<u32>,
     totals: Vec<Totals>,
+    modes: Vec<i64>,
 }
 
 impl DirTree {
@@ -325,6 +370,11 @@ impl DirTree {
 
     pub fn totals(&self, id: u32) -> &Totals {
         &self.totals[id as usize]
+    }
+
+    /// The directory's own mode, or `DIR_MODE_UNKNOWN`.
+    pub fn dir_mode(&self, id: u32) -> i64 {
+        self.modes[id as usize]
     }
 
     /// A directory's path as stored: the crawl root, then each name below it.
@@ -426,7 +476,7 @@ pub fn encode_summary(rows: &SummaryRows) -> Result<Vec<u8>> {
     for group in rows.order.chunks(SUMMARY_ROW_GROUP_ROWS) {
         let n = group.len();
         let mut path = StringBuilder::with_capacity(n, n * 64);
-        let mut cols: Vec<Int64Builder> = (0..12).map(|_| Int64Builder::with_capacity(n)).collect();
+        let mut cols: Vec<Int64Builder> = (0..13).map(|_| Int64Builder::with_capacity(n)).collect();
         for &id in group {
             let t = rows.dirs.totals(id);
             path.append_value(rows.dirs.path(id));
@@ -443,6 +493,7 @@ pub fn encode_summary(rows: &SummaryRows) -> Result<Vec<u8>> {
                 t.min_gid,
                 t.max_gid,
                 t.min_mode,
+                rows.dirs.dir_mode(id),
             ];
             for (col, v) in cols.iter_mut().zip(values) {
                 col.append_value(v);
@@ -543,6 +594,46 @@ impl SummarySource {
             .max_by_key(|key| key.len())
             .map(String::as_str)
     }
+
+    /// Whether every summary holds `column`, read from each file's footer. A probe of the
+    /// `read_parquet` relation sees only the first file's schema, so a `--partition` run by a
+    /// newer xdu over an older one's summaries passed it or failed with DuckDB's own schema
+    /// error, by file order.
+    pub fn every_summary_has(&self, conn: &duckdb::Connection, column: &str) -> Result<bool> {
+        let sql = format!(
+            "SELECT count(DISTINCT file_name) FROM parquet_schema([{}]) WHERE name = ?",
+            vec!["?"; self.params.len()].join(", ")
+        );
+        let mut params: Vec<&str> = self.params.iter().map(String::as_str).collect();
+        params.push(column);
+        let n: i64 = conn.query_row(&sql, duckdb::params_from_iter(params), |r| r.get(0))?;
+        Ok(n as usize == self.params.len())
+    }
+}
+
+/// `path` as a `read_parquet` pattern naming only itself, or `None` when none can.
+///
+/// DuckDB expands a path holding `*`, `?` or `[` as a glob, and a one-character class makes each
+/// literal again (`b[[]old]` names `b[old]`); `{` is not special to it. Inside a glob a `\`
+/// matched nothing under any escape tried on DuckDB 1.4.4, so a path holding one beside a
+/// metacharacter has no pattern. Refusing every metacharacter instead sent each reader of an
+/// index with one partition named like `b[old]` back to the file rows, and `xdu-report open`
+/// to an error.
+pub fn glob_literal(path: &str) -> Option<String> {
+    if !path.contains(['*', '?', '[']) {
+        return Some(path.to_string());
+    }
+    if path.contains('\\') {
+        return None;
+    }
+    Some(
+        path.chars()
+            .map(|c| match c {
+                '*' | '?' | '[' => format!("[{c}]"),
+                c => c.to_string(),
+            })
+            .collect(),
+    )
 }
 
 /// The summaries a reader of a local index may answer from, or `None` to read the file rows.
@@ -550,8 +641,8 @@ impl SummarySource {
 /// `partitions` are the partitions the reader can open in its scope (`layout::readable_partitions`),
 /// so a partition it cannot open is neither read nor named, exactly as the chunk glob skips it.
 /// Every one of them must hold a summary: a partition without one would drop out of every total
-/// without a word. A summary path holding a glob metacharacter is not used either, since
-/// `read_parquet` expands each path it is given as a glob.
+/// without a word. Each path is bound as `glob_literal` gives it, and one it cannot name exactly
+/// is `None` too.
 pub fn summary_source(
     index: &std::path::Path,
     partitions: &[String],
@@ -563,11 +654,11 @@ pub fn summary_source(
     let mut params = Vec::with_capacity(partitions.len());
     for key in partitions {
         let path = index.join(key).join(SUMMARY_FILE);
-        let text = path.to_str()?;
-        if text.contains(['*', '?', '[', '{', '\\']) || !path.is_file() {
+        let literal = glob_literal(path.to_str()?)?;
+        if !path.is_file() {
             return None;
         }
-        params.push(text.to_string());
+        params.push(literal);
     }
     let root = match root.trim_end_matches('/') {
         "" => "/".to_string(),
@@ -896,11 +987,16 @@ mod tests {
         std::fs::create_dir_all(index.join("d")).unwrap();
         assert!(summary_source(&index, &["a".into(), "d".into()], "/data").is_none());
         assert!(summary_source(&index, &[], "/data").is_none());
-        // A path DuckDB would expand as a glob is not used.
+        // A path DuckDB would expand as a glob is bound escaped, and one it cannot name is not
+        // used.
         let globby = tmp.path().join("i[1]");
-        std::fs::create_dir_all(globby.join("a")).unwrap();
-        std::fs::write(globby.join("a").join(SUMMARY_FILE), b"").unwrap();
-        assert!(summary_source(&globby, &["a".into()], "/data").is_none());
+        for key in ["a", "b\\x"] {
+            std::fs::create_dir_all(globby.join(key)).unwrap();
+            std::fs::write(globby.join(key).join(SUMMARY_FILE), b"").unwrap();
+        }
+        let src = summary_source(&globby, &["a".into()], "/data").unwrap();
+        assert!(src.params[0].contains("/i[[]1]/a/"), "{}", src.params[0]);
+        assert!(summary_source(&globby, &["b\\x".into()], "/data").is_none());
     }
 
     #[test]
@@ -980,6 +1076,77 @@ mod tests {
             }
         }
         assert_eq!(got, merged(&rows));
+    }
+
+    #[test]
+    fn glob_literal_wraps_each_metacharacter_and_refuses_a_backslash_beside_one() {
+        assert_eq!(
+            glob_literal("/i/a/.xdu-dirs").as_deref(),
+            Some("/i/a/.xdu-dirs")
+        );
+        assert_eq!(glob_literal("/i/c{1,2}").as_deref(), Some("/i/c{1,2}"));
+        assert_eq!(glob_literal("/i/b\\x").as_deref(), Some("/i/b\\x"));
+        assert_eq!(glob_literal("/i/b[old]").as_deref(), Some("/i/b[[]old]"));
+        assert_eq!(
+            glob_literal("/i[5]/q?*").as_deref(),
+            Some("/i[[]5]/q[?][*]")
+        );
+        assert_eq!(glob_literal("/i/b[\\x"), None);
+    }
+
+    /// Directory modes land on their rows; a directory holding no file is left out however it
+    /// was recorded; a row no stat reached says so.
+    #[test]
+    fn dir_rollup_records_directory_modes() {
+        let mut r = DirRollup::new("/r");
+        r.note_dir("/r", 0o755).unwrap();
+        r.note_dir("/r/open", 0o711).unwrap();
+        r.add("/r/open/f", 1, 0, 0, 0o644, 0, 0, 0).unwrap();
+        r.note_dir("/r/open/empty", 0o700).unwrap();
+        r.note_dir("/r/closed", 0o2770).unwrap();
+        r.note_dir("/r/closed/sub", 0o755).unwrap();
+        r.add("/r/closed/sub/g", 2, 0, 0, 0o644, 0, 0, 0).unwrap();
+        // Back into a directory after leaving it: a second row, its mode not restated.
+        r.add("/r/open/h", 4, 0, 0, 0o644, 0, 0, 0).unwrap();
+        let rows = r.finish().unwrap();
+
+        let (batches, _) = read_back(encode_summary(&rows).unwrap());
+        // (path, files, dir_mode)
+        let mut got: Vec<(String, i64, i64)> = Vec::new();
+        for b in &batches {
+            let path = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .unwrap();
+            let int = |c: usize, i: usize| {
+                b.column(c)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .unwrap()
+                    .value(i)
+            };
+            for i in 0..b.num_rows() {
+                got.push((path.value(i).to_string(), int(2, i), int(13, i)));
+            }
+        }
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("/r".to_string(), 3, 0o755),
+                ("/r/closed".to_string(), 1, 0o2770),
+                ("/r/closed/sub".to_string(), 1, 0o755),
+                ("/r/open".to_string(), 1, DIR_MODE_UNKNOWN),
+                ("/r/open".to_string(), 1, 0o711),
+            ]
+        );
+        assert!(r_outside_root_is_refused());
+    }
+
+    fn r_outside_root_is_refused() -> bool {
+        let mut r = DirRollup::new("/r");
+        r.note_dir("/elsewhere", 0o755).is_err() && r.note_dir("relative", 0o755).is_err()
     }
 
     /// Row groups are `SUMMARY_ROW_GROUP_ROWS` rows, and `path` statistics are not truncated.

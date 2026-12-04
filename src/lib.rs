@@ -806,6 +806,12 @@ impl FromStr for SortMode {
     }
 }
 
+/// `regexp_extract(path, PARENT_DIR_REGEX, 1)` is the directory holding `path`: everything before
+/// its last `/`. RE2's `.` stops at a newline, which a directory name may hold, and without `(?s)`
+/// the extract fails, so the file's directory read as empty and its file fell out of every
+/// directory it lies in.
+pub const PARENT_DIR_REGEX: &str = "(?s)^(.*)/[^/]*$";
+
 /// Translate a glob pattern into an anchored regular expression for `regexp_matches`.
 ///
 /// The query builder speaks one dialect — regex — so a glob is converted at ingestion and

@@ -1326,6 +1326,15 @@ impl PartitionBuffer {
         Ok(())
     }
 
+    /// Record a directory's own mode (`st_mode & 0o7777`) for the partition's summary. `path`
+    /// is the directory's stored path: the crawl root, or a directory below it.
+    pub fn add_dir(&mut self, path: &str, mode: i64) -> Result<()> {
+        if let Some(ref mut dirs) = self.dirs {
+            dirs.note_dir(path, mode)?;
+        }
+        Ok(())
+    }
+
     pub fn flush(&mut self) -> Result<()> {
         if self.buffered == 0 {
             return Ok(());

@@ -237,3 +237,216 @@ fn test_an_index_is_required() {
     assert!(!ok);
     assert!(err.contains("an index is required"), "{err}");
 }
+
+/// A tree whose directory and file modes decide, file by file, whether any user can read it.
+/// Returns the source root; `f0`, `open/f1` and `open/sub/f2` are the readable ones.
+fn mode_tree(tmp: &Path) -> PathBuf {
+    let root = tmp.join("source");
+    // (path, size, mode); directories end in '/'.
+    let entries: &[(&str, usize, u32)] = &[
+        ("open/", 0, 0o755),
+        ("open/sub/", 0, 0o711),
+        ("open/hidden/", 0, 0o700),
+        ("open/empty/", 0, 0o700),
+        ("closed/", 0, 0o750),
+        ("f0", 1, 0o644),
+        ("open/f1", 2, 0o644),
+        ("open/sub/f2", 4, 0o644),
+        ("open/sub/f3", 8, 0o600),
+        ("open/hidden/f5", 16, 0o644),
+        ("closed/f4", 32, 0o644),
+    ];
+    fs::create_dir_all(&root).unwrap();
+    for (path, size, _) in entries {
+        let p = root.join(path);
+        if path.ends_with('/') {
+            fs::create_dir_all(&p).unwrap();
+        } else {
+            create_test_file(&p, *size).unwrap();
+        }
+    }
+    for (path, _, mode) in entries.iter().rev() {
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(*mode)).unwrap();
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    root
+}
+
+#[test]
+fn test_open_counts_only_files_every_user_can_reach() {
+    let tmp = TempDir::new().unwrap();
+    let root = mode_tree(tmp.path());
+    for split in [None, Some("2")] {
+        let index = tmp
+            .path()
+            .join(format!("index-{}", split.unwrap_or("flat")));
+        let mut args = vec![
+            root.to_str().unwrap(),
+            "-o",
+            index.to_str().unwrap(),
+            "--apparent-size",
+        ];
+        if let Some(depth) = split {
+            args.extend(["--split-depth", depth]);
+        }
+        let (_, err, ok) = common::run_xdu(&args);
+        assert!(ok, "xdu failed: {err}");
+
+        let (out, _) = report(&index, &["open", "-n", "0", "-f", "csv"]);
+        assert_eq!(
+            csv_rows(&out),
+            vec![
+                // open/f1 and open/sub/f2 of open's 2+4+8+16 bytes; f0 of the loose 1.
+                vec!["open", "2", "6", "0.500000", "0.200000"],
+                vec![".", "1", "1", "1.000000", "1.000000"],
+            ],
+            "split {split:?}"
+        );
+        let (table, _) = report(&index, &["open"]);
+        assert!(
+            table.contains("3 of 6 files (50.0%)"),
+            "split {split:?}: {table}"
+        );
+        // -u narrows the files and keeps every directory above them.
+        let (out, _) = report(&index, &["open", "-u", "open", "-f", "csv"]);
+        assert_eq!(
+            csv_rows(&out),
+            vec![vec!["open", "2", "6", "0.500000", "0.200000"]]
+        );
+    }
+    // Opening a directory to search opens what it holds that grants read.
+    fs::set_permissions(root.join("closed"), fs::Permissions::from_mode(0o751)).unwrap();
+    let index = tmp.path().join("index-reopened");
+    build_index(&root, &index);
+    let (out, _) = report(&index, &["open", "-f", "csv"]);
+    assert!(
+        csv_rows(&out).contains(&vec![
+            "closed".to_string(),
+            "1".into(),
+            "32".into(),
+            "1.000000".into(),
+            "1.000000".into()
+        ]),
+        "{out}"
+    );
+}
+
+#[test]
+fn test_open_refuses_an_index_without_directory_modes() {
+    let tmp = TempDir::new().unwrap();
+    let root = mode_tree(tmp.path());
+    let index = tmp.path().join("index");
+    build_index(&root, &index);
+    // A marker that does not claim summaries leaves nothing to read modes from.
+    let marker = index.join(".xdu-complete");
+    let body = fs::read_to_string(&marker).unwrap();
+    let stripped: String = body
+        .lines()
+        .filter(|l| !l.starts_with("dir_summary=") && !l.starts_with("summary_root="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&marker, stripped).unwrap();
+    let all = ["open", "-i", index.to_str().unwrap()];
+    let (out, err, ok) = run_with_stdin("xdu-report", &all, None);
+    assert!(!ok, "open over an index without summaries succeeded: {out}");
+    assert!(err.contains("directory modes"), "{err}");
+}
+
+#[test]
+fn test_open_names_a_partition_that_does_not_exist() {
+    let tmp = TempDir::new().unwrap();
+    let root = mode_tree(tmp.path());
+    let index = tmp.path().join("index");
+    build_index(&root, &index);
+    let all = ["open", "-u", "nosuch", "-i", index.to_str().unwrap()];
+    let (out, err, ok) = run_with_stdin("xdu-report", &all, None);
+    assert!(!ok, "open over a missing partition succeeded: {out}");
+    assert!(
+        err.contains("no partition nosuch") && !err.contains("Re-index"),
+        "{err}"
+    );
+}
+
+/// A tree whose names hold a newline or a glob metacharacter, each top-level directory open
+/// and holding one readable file, plus one readable file under a closed directory whose name
+/// holds a newline. `unnamable` adds a partition holding both `[` and a backslash. Returns the
+/// root and the number of files any user can read.
+fn awkward_tree(tmp: &Path, unnamable: bool) -> (PathBuf, usize) {
+    let root = tmp.join("awkward");
+    let mut open = vec![
+        "a/x\ny/f", "b[old]/f", "c{1,2}/f", "q?x/f", "st*r/f", "bs\\x/f",
+    ];
+    if unnamable {
+        open.push("b[s\\x/f");
+    }
+    let mode = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    for path in open.iter().chain(&["a/shut\nme/g"]) {
+        let file = root.join(path);
+        create_test_file(&file, 1).unwrap();
+        mode(&file, 0o644);
+        for dir in file
+            .ancestors()
+            .skip(1)
+            .take_while(|d| d.starts_with(&root))
+        {
+            mode(dir, 0o755);
+        }
+    }
+    mode(&root.join("a/shut\nme"), 0o700);
+    (root, open.len())
+}
+
+#[test]
+fn test_open_reads_names_holding_newlines_and_glob_characters() {
+    let tmp = TempDir::new().unwrap();
+    for unnamable in [false, true] {
+        let case = tmp.path().join(format!("case-{unnamable}"));
+        let (root, open) = awkward_tree(&case, unnamable);
+        let index = case.join("index");
+        build_index(&root, &index);
+        let all = ["open", "-i", index.to_str().unwrap()];
+        let (out, err, ok) = run_with_stdin("xdu-report", &all, None);
+        if unnamable {
+            // Re-indexing cannot name it either, so the refusal names the path instead.
+            assert!(!ok, "open over an unnamable summary path succeeded: {out}");
+            assert!(
+                err.contains("cannot read") && !err.contains("Re-index"),
+                "{err}"
+            );
+        } else {
+            assert!(ok, "open failed: {err}");
+            assert!(
+                out.contains(&format!("{open} of {} files", open + 1)),
+                "{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_open_refuses_summaries_mixed_with_older_ones_in_any_order() {
+    let tmp = TempDir::new().unwrap();
+    let root = mode_tree(tmp.path());
+    // `closed` is bound before `open`; an older summary in either place must be found.
+    for older in ["closed", "open"] {
+        let index = tmp.path().join(format!("index-{older}"));
+        build_index(&root, &index);
+        let summary = index.join(older).join(".xdu-dirs");
+        let rewritten = index.join(older).join("rewritten");
+        let conn = xdu::engine::open_connection().unwrap();
+        conn.execute_batch(&format!(
+            "COPY (SELECT * EXCLUDE (dir_mode) FROM read_parquet('{}')) TO '{}' (FORMAT parquet)",
+            summary.display(),
+            rewritten.display()
+        ))
+        .unwrap();
+        fs::rename(&rewritten, &summary).unwrap();
+        let all = ["open", "-i", index.to_str().unwrap()];
+        let (out, err, ok) = run_with_stdin("xdu-report", &all, None);
+        assert!(!ok, "open over mixed summaries succeeded: {out}");
+        assert!(
+            err.contains("directory modes") && !err.contains("schema mismatch"),
+            "older {older}: {err}"
+        );
+    }
+}

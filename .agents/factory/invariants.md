@@ -234,13 +234,17 @@ ordering is load-bearing:
   `parquet_source` on the same terms.
 - A directory-summary read binds every summary path: `summary::summary_source` writes
   `read_parquet([?, …], hive_partitioning = false, filename = true)` with one value per readable
-  partition, and returns `None`, sending the reader to the file rows, for a path holding a glob
-  metacharacter, since `read_parquet` expands each value as a glob. The local raw-glob exception
-  does not extend to it. `summary::tests::summary_source_binds_every_path` holds it. Nor does it
-  extend to the files a summary listing reads beside the summaries: the owning partition's key
-  can be a nested directory name, so `view_query::Relation::partition_bound` binds its glob on
-  both transports, and `view_tests::summary_view_binds_a_nested_partition_key` holds it with a
-  name that would close the string literal.
+  partition, each escaped by `summary::glob_literal` (`[`, `*` and `?` wrapped in one-character
+  classes), since `read_parquet` expands each value as a glob; it returns `None`, sending the
+  reader to the file rows, only for a path no pattern names (a backslash beside one of those).
+  The local raw-glob exception does not extend to it.
+  `summary::tests::summary_source_binds_every_path` holds it. Nor does it extend to the files a
+  summary listing reads beside the summaries: the owning partition's key can be a nested
+  directory name, so `view_query::Relation::partition_bound` binds its glob on both transports,
+  its local directory part escaped as the summary path was.
+  `view_tests::summary_view_binds_a_nested_partition_key` holds it with a name that would close
+  the string literal, and `view_tests::summary_view_reads_a_partition_named_with_glob_characters`
+  with a `[` beside a sibling the raw name would match.
   `summary::summary_source_s3` binds the same way: two `glob(?)` listings and one bound URL per
   summary; the wire tests `du_prefix_with_a_quote_matches_local` and
   `view_summary_listings_match_local_for_every_sort` hold it over S3.

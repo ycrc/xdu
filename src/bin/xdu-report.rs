@@ -7,8 +7,11 @@ use clap::Parser;
 use xdu::cli::{ReportKind, XduReportArgs};
 use xdu::diff::discover_index_root;
 use xdu::layout::{Manifest, readable_partitions};
-use xdu::report::{Scope, age_usage, cold_directories, extension_usage, owner_usage};
-use xdu::{IndexLocator, QueryFilters, open_index, parquet_source, resolve_group, resolve_user};
+use xdu::report::{Scope, age_usage, cold_directories, extension_usage, open_files, owner_usage};
+use xdu::summary::{SUMMARY_FILE, glob_literal, summary_source};
+use xdu::{
+    IndexLocator, QueryFilters, open_index_marked, parquet_source, resolve_group, resolve_user,
+};
 
 fn main() -> Result<()> {
     let args = XduReportArgs::parse();
@@ -19,7 +22,7 @@ fn main() -> Result<()> {
 
     // The marker gates first, then the note on partitions this user cannot read: a report
     // over a mirrored index covers what its reader may see, and says what it left out.
-    let (index, conn) = open_index(index_arg)?;
+    let (index, conn, claims_summaries) = open_index_marked(index_arg)?;
     if let IndexLocator::Local(ref path) = index {
         xdu::note_unreadable(path, common.partition.as_deref())?;
     }
@@ -82,6 +85,62 @@ fn main() -> Result<()> {
                 common.time,
                 cutoff,
                 max_depth,
+                common.top,
+            )?
+        }
+        ReportKind::Open => {
+            // Directory modes live only in the summaries, and only a local index's summaries
+            // are listed per readable partition, the scope every other local report has.
+            let IndexLocator::Local(ref path) = index else {
+                anyhow::bail!("xdu-report open takes a local index");
+            };
+            let unavailable = || {
+                anyhow::anyhow!(
+                    "xdu-report open needs directory summaries that record directory modes; \
+                     {} has none it can use. Re-index it with this version of xdu (a full \
+                     run, not --partition).",
+                    path.display()
+                )
+            };
+            if !claims_summaries {
+                return Err(unavailable());
+            }
+            let root = match Manifest::load(path)? {
+                Some(m) => m.root,
+                None => return Err(unavailable()),
+            };
+            let partitions = readable_partitions(path, common.partition.as_deref())?.partitions;
+            if partitions.is_empty() {
+                anyhow::bail!(
+                    "{} holds no partition {}",
+                    path.display(),
+                    common.partition.as_deref().unwrap_or("at all")
+                );
+            }
+            // A path no pattern names exactly is not cured by re-indexing, so it is named.
+            if let Some(summary) = partitions
+                .iter()
+                .map(|key| path.join(key).join(SUMMARY_FILE))
+                .find(|p| p.to_str().and_then(glob_literal).is_none())
+            {
+                anyhow::bail!(
+                    "xdu-report open cannot read {}: DuckDB cannot name a path that is not \
+                     UTF-8 or holds \\ beside * ? or [; rename or link the index or the \
+                     directory",
+                    summary.display()
+                );
+            }
+            let dirs = summary_source(path, &partitions, &root).ok_or_else(unavailable)?;
+            // A summary written before directory modes were recorded has no such column.
+            if !dirs.every_summary_has(&conn, "dir_mode")? {
+                return Err(unavailable());
+            }
+            open_files(
+                &conn,
+                &scope,
+                &dirs.from,
+                &dirs.params,
+                &dirs.root,
                 common.top,
             )?
         }

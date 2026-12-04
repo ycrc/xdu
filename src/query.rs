@@ -20,8 +20,8 @@ use crate::cli::{QueryFormat, XduQueryArgs};
 use crate::layout::{partition_key_sql, top_level_key_sql};
 use crate::report::{Cell, classified_extension_sql, csv_field, human, raw, raw_extension_sql};
 use crate::{
-    IndexLocator, ModePredicate, QueryFilters, group_name, parse_mode_spec, parse_size,
-    resolve_group, resolve_user, sql_quote, user_name,
+    IndexLocator, ModePredicate, PARENT_DIR_REGEX, QueryFilters, group_name, parse_mode_spec,
+    parse_size, resolve_group, resolve_user, sql_quote, user_name,
 };
 
 /// The eight index columns.
@@ -890,7 +890,7 @@ impl Plan {
         }
         if let Some(start) = sg.root_start {
             files = format!(
-                "SELECT *, regexp_extract(substr(path, {start}), '^(.*)/[^/]*$', 1) AS __rdir \
+                "SELECT *, regexp_extract(substr(path, {start}), '{PARENT_DIR_REGEX}', 1) AS __rdir \
                  FROM ({files})"
             );
         }
@@ -1089,7 +1089,7 @@ impl Gen<'_> {
             Expr::Group => "gid".into(),
             Expr::Ext => "__ext".into(),
             Expr::Dir => {
-                "coalesce(nullif(regexp_extract(path, '^(.*)/[^/]*$', 1), ''), '/')".into()
+                format!("coalesce(nullif(regexp_extract(path, '{PARENT_DIR_REGEX}', 1), ''), '/')")
             }
             Expr::DirN(n) => {
                 debug_assert!(self.root_start.is_some());

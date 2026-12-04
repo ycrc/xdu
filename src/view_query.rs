@@ -19,7 +19,7 @@ use crate::diff::{
     DiffSide, DiffUnit, diff_as_index_sql, diff_units, discover_index_root, union_hidden,
 };
 use crate::layout::{readable_partitions, top_level_key_sql};
-use crate::summary::{Source, SummarySource};
+use crate::summary::{Source, SummarySource, glob_literal};
 use crate::{
     IndexLocator, QueryFilters, ROOT_PARTITION, SortMode, index_glob, index_glob_s3,
     parquet_source, sql_quote,
@@ -156,12 +156,21 @@ impl Relation {
 
     /// The files of one partition key, its glob bound on either transport. A key below the
     /// top level is a directory name any user who can write there chooses, so unlike a
-    /// top-level name it never reaches the statement as text. A key holding a glob
-    /// metacharacter never gets here: `summary_source` refuses its summary path, and the S3
-    /// writer refuses the partition.
+    /// top-level name it never reaches the statement as text. A local key holding `[`, `*` or
+    /// `?` gets here once `summary_source` has bound its summary through `glob_literal`, so the
+    /// directory part is escaped the same way: written raw, `proj/b[old]` read `proj/bo`'s
+    /// chunks, and a listing of `b[old]` silently left out the files lying in it. A path
+    /// `glob_literal` cannot name never gets here, since `summary_source` refused it; the S3
+    /// writer refuses such a partition outright.
     pub fn partition_bound(index: &IndexLocator, key: &str) -> Relation {
         let glob = match index {
-            IndexLocator::Local(path) => index_glob(path, Some(key)),
+            IndexLocator::Local(path) => {
+                let dir = format!("{}/{}", path.display(), key.trim_matches('/'));
+                match glob_literal(&dir) {
+                    Some(dir) => format!("{dir}/**/*.parquet"),
+                    None => index_glob(path, Some(key)),
+                }
+            }
             IndexLocator::S3(locator) => index_glob_s3(locator, Some(key)),
         };
         Relation {

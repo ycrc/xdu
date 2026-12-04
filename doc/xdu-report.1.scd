@@ -14,6 +14,8 @@ xdu-report - summarize a file metadata index by extension, owner and age
 
 *xdu-report* *cold* _DAYS_ \[*--max-depth* _N_] \[_OPTIONS_]
 
+*xdu-report* *open* \[_OPTIONS_]
+
 # DESCRIPTION
 
 *xdu-report* answers questions about where the space in a tree goes, from a
@@ -58,6 +60,20 @@ an error. Root, reading every partition, reports on the whole index.
 	holds files only: a directory with no files below it is never listed, and
 	one recent file keeps every directory above it from being cold. Takes a
 	local index.
+
+*open*
+	Files any user can read, per top-level directory, largest first: the file
+	grants others read, and every directory from the crawl root down to it
+	grants others search, which reaching a file by its path takes. Each row
+	gives the files and bytes readable, and their share of that directory's
+	files and bytes; a last line gives the totals. A file directly in the crawl
+	root is listed under a directory named for it, a single dot. The
+	directory modes come from the directory summaries, so *open* needs an index
+	whose summaries record them, written by a full run of an *xdu* that does,
+	and refuses any other. A directory whose mode was not recorded counts as
+	closed. Directories above the crawl root are not checked, and access
+	control lists are not consulted: the answer is what the permission bits
+	alone grant. Takes a local index.
 
 # OPTIONS
 
@@ -155,6 +171,10 @@ How old one project's data is:
 Directories nothing has modified in two years, three levels deep:
 
 	xdu-report cold 730 -i /index/project --max-depth 3
+
+Files anyone on the system can read, for every top-level directory:
+
+	xdu-report open -i /index/project -n 0
 
 # SEE ALSO
 

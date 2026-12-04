@@ -553,8 +553,14 @@ pinned `httpfs`, with the glob a bound parameter (`lib::parquet_source`); `xdu-r
   `summary::DirRollup` and, after `finalize_partition`, `encode_summary` gives the sink
   `<partition>/.xdu-dirs` through `IndexSink::put_summary`: one row per directory holding the
   partition's files or above one, up to the crawl root, with recursive counts, bytes, time bounds,
-  uid/gid ranges and least mode. Rows are partial totals that readers merge with `GROUP BY path`,
-  so a directory spanning partitions needs no cross-driver merge. Locally it is written as
+  uid/gid ranges and least mode, and the directory's own mode (`dir_mode`, `DIR_MODE_UNKNOWN` = -1
+  where no stat reached the row; readers take `max`). The walker lstats directories on the pool
+  beside files and hands each to `DirRollup::note_dir`; the driver stats the chain from the crawl
+  root to the walk root's parent, so every row on a file's path can carry a mode. A directory
+  that ends with no file below it is dropped at `finish`, so the rows stay those of
+  directories holding files. `xdu-report open` is the reader of `dir_mode`. Rows are partial
+  totals that readers merge with `GROUP BY path`, so a directory spanning partitions needs no
+  cross-driver merge. Locally it is written as
   `.xdu-dirs.partial`, given the chunks' access and renamed; a partition with no files has its
   summary removed, and `remove_stale_partition` removes it with the chunks. The name does not end
   in `.parquet`, so no chunk glob reads it. The marker carries `dir_summary=1` only after a full
@@ -564,20 +570,22 @@ pinned `httpfs`, with the glob a bound parameter (`lib::parquet_source`); `xdu-r
   run: the summaries it rewrote reach a different root than the rest. A
   nested split point named `.xdu-dirs` or `.xdu-dirs.partial` is refused by `resolve_split_points`.
   The rollup holds ~160 B per directory of the partition being written (measured on 2.8M
-  directories). `S3Sink` PUTs `.xdu-dirs` at its final key, DELETEs it for an emptied partition,
+  directories, before `dir_mode` added 8 B and directories with no files began to take a node). `S3Sink` PUTs `.xdu-dirs` at its final key, DELETEs it for an emptied partition,
   and for a `--partition` run HEADs and GETs the marker (capped) before the clear. Readers:
   `open_index_marked` returns whether the marker the gates read claims summaries, and
   `summary::summary_source` builds `read_parquet([?, …])` with one bound path per readable
-  partition in scope, or `None` (the file rows) when any lacks a summary or a path holds a glob
-  metacharacter; `summary_source_s3` lists chunks and summaries with two bound `glob(?)`s, binds
+  partition in scope, each escaped by `summary::glob_literal` so a `[`, `*` or `?` in a name is
+  read literally, or `None` (the file rows) when any lacks a summary or a path holds a backslash
+  beside one of those, which no DuckDB pattern names exactly; `summary_source_s3` lists chunks and summaries with two bound `glob(?)`s, binds
   each summary URL, and takes the crawl root from the shallowest summary row, since an `s3://`
   index has no manifest. `xdu-du` (`du::DuIndex`) answers from it, falling back per statement on any
   error and per `PATH` when no row names it. `xdu-view` routes each listing through
   `view_query::partitions_routed`/`directory_routed`: summaries only with no condition and no
   comparison, chosen per query since filters change in the TUI; a directory's own files still
   come from the file rows of its owning partition (`SummarySource::owning_partition`), read
-  through `Relation::partition_bound` with the glob bound on both transports: a nested key is a
-  directory name any user who can write there chooses, unlike a top-level name. A
+  through `Relation::partition_bound` with the glob bound on both transports, and its local
+  directory part escaped by `glob_literal` as the summary path is: a nested key is a directory
+  name any user who can write there chooses, unlike a top-level name. A
   top-level line groups each partition's root row by the partition's top-level key
   (`SummarySource::top_level_key_sql`), as the file rows group by theirs, never the rows one
   level below the root: when a top-level directory is not a split point, `__root__` is walked to
@@ -625,10 +633,10 @@ pinned `httpfs`, with the glob a bound parameter (`lib::parquet_source`); `xdu-r
   0/1/2 like `diff`. Against a local index whose root lies in a snapshot, `xdu-du` reads a live
   `PATH` as its snapshot copy (`Manifest::locate`) and warns on one outside the root.
 - `xdu-report ext|owner [--by user|group|user,group]|age [--buckets DAYS,...]|cold DAYS
-  [--max-depth N]` with `-i/--index DIR|s3://BUCKET/PREFIX (env XDU_INDEX) [-u NAME] [-p PATTERN]
+  [--max-depth N]|open` with `-i/--index DIR|s3://BUCKET/PREFIX (env XDU_INDEX) [-u NAME] [-p PATTERN]
   [--regex] [--min/max-size] [--owner] [--group] [--time atime|mtime|ctime (dflt mtime)]
-  [-n/--top N] [-f/--format table|csv|json]`, accepted before or after the report; `cold` takes a
-  local index.
+  [-n/--top N] [-f/--format table|csv|json]`, accepted before or after the report; `cold` and
+  `open` take a local index, and `open` one whose summaries record directory modes.
 - `xdu-query -i/--index DIR|s3://BUCKET/PREFIX (env XDU_INDEX) [-u NAME] [-p PATTERN] [--regex]
   [--size|--uid/--owner|--gid/--group|--mode|--atime|--mtime|--ctime|--ext FILTER]...
   [-g/--group-by KEYS] [-s/--select COLUMNS] [--having 'EXPR FILTER']... [--sort KEYS] [-l/--limit N]

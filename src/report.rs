@@ -10,7 +10,7 @@ use anyhow::Result;
 use duckdb::{Connection, params_from_iter};
 
 use crate::cli::{OwnerBy, ReportFormat, TimeField};
-use crate::{format_bytes, format_epoch, group_name, sql_quote, user_name};
+use crate::{PARENT_DIR_REGEX, format_bytes, format_epoch, group_name, sql_quote, user_name};
 
 /// One cell of a report: what it holds decides how each format prints it.
 #[derive(Clone, Debug, PartialEq)]
@@ -466,7 +466,7 @@ pub fn cold_directories(
     // unquoted.
     let sql = format!(
         "WITH files AS ( \
-            SELECT regexp_extract(substr(path, {start}), '^(.*)/[^/]*$', 1) AS dir, \
+            SELECT regexp_extract(substr(path, {start}), '{PARENT_DIR_REGEX}', 1) AS dir, \
                    {t} AS t, size, uid, gid \
             FROM {from} WHERE starts_with(path, {root_slash}) {and_filter}), \
          dirs AS ( \
@@ -557,6 +557,124 @@ pub fn cold_directories(
             "{} in the {n} director{} listed",
             format_bytes(listed.max(0) as u64),
             if n == 1 { "y" } else { "ies" }
+        )),
+    })
+}
+
+/// SQL for the directory holding `path`: everything before its last `/`, and `/` for an entry
+/// directly below the filesystem root.
+fn parent_sql(path: &str) -> String {
+    format!("coalesce(nullif(regexp_extract({path}, '{PARENT_DIR_REGEX}', 1), ''), '/')")
+}
+
+/// Files any user can read, per top-level directory, largest first: the file grants others
+/// read (`o+r`), and every directory from the crawl `root` down to the file's own grants
+/// others search (`o+x`), which is what reaching a file by path takes.
+///
+/// Directory modes come from the summaries (`dirs_from`, bound by `dirs_params`), whose rows
+/// cover every directory holding a file and each ancestor up to the root. A directory whose
+/// mode was not recorded counts as closed, so the answer never overstates what is open. The
+/// walk from the root follows only open directories, so a closed lab directory prunes its
+/// whole subtree before any file is read. Directories above the crawl root are not checked,
+/// and ACLs are not consulted: the answer is what the permission bits alone grant.
+#[allow(clippy::too_many_arguments)]
+pub fn open_files(
+    conn: &Connection,
+    scope: &Scope,
+    dirs_from: &str,
+    dirs_params: &[String],
+    root: &str,
+    top: usize,
+) -> Result<Table> {
+    let start = if root == "/" {
+        2
+    } else {
+        root.chars().count() + 2
+    };
+    // Bound in text order: the root, the summaries, the root again, then the file source.
+    let sql = format!(
+        "WITH RECURSIVE d AS ( \
+            SELECT path, max(dir_mode) AS mode, \
+                   CASE WHEN path = ? THEN NULL ELSE {dir_parent} END AS parent \
+            FROM {dirs_from} GROUP BY path), \
+         reach(path) AS ( \
+            SELECT path FROM d WHERE path = ? AND mode >= 0 AND (mode & 1) <> 0 \
+            UNION ALL \
+            SELECT d.path FROM d JOIN reach r ON d.parent = r.path \
+            WHERE d.mode >= 0 AND (d.mode & 1) <> 0), \
+         f AS ( \
+            SELECT substr(path, {start}) AS rel, size, \
+                   (mode & 4) <> 0 AND {file_parent} IN (SELECT path FROM reach) AS open \
+            FROM {from} {filter}) \
+         SELECT CASE WHEN position('/' IN rel) = 0 THEN '.' ELSE split_part(rel, '/', 1) END \
+                    AS top, \
+                count(*) FILTER (WHERE open), \
+                coalesce(sum(size) FILTER (WHERE open), 0)::BIGINT, \
+                count(*), coalesce(sum(size), 0)::BIGINT \
+         FROM f GROUP BY top",
+        dir_parent = parent_sql("path"),
+        file_parent = parent_sql("path"),
+        from = scope.from,
+        filter = scope.where_clause(),
+    );
+    let mut params: Vec<String> = vec![root.to_string()];
+    params.extend(dirs_params.iter().cloned());
+    params.push(root.to_string());
+    params.extend(scope.params.iter().cloned());
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt
+        .query_map(params_from_iter(&params), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let (open_files, open_bytes, all_files, all_bytes) = rows
+        .iter()
+        .fold((0i64, 0i64, 0i64, 0i64), |(a, b, c, d), r| {
+            (a + r.1, b + r.2, c + r.3, d + r.4)
+        });
+    rows.retain(|r| r.1 > 0);
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    if top > 0 {
+        rows.truncate(top);
+    }
+    Ok(Table {
+        title: "Files any user can read: o+r on the file, o+x on every directory down to it".into(),
+        columns: vec![
+            "directory",
+            "files",
+            "bytes",
+            "share of files",
+            "share of bytes",
+        ],
+        rows: rows
+            .into_iter()
+            .map(|(d, n, b, all_n, all_b)| {
+                vec![
+                    Cell::Text(d),
+                    Cell::Count(n),
+                    Cell::Bytes(b),
+                    share(n, all_n),
+                    share(b, all_b),
+                ]
+            })
+            .collect(),
+        footer: Some(format!(
+            "{} of {} files ({:.1}%), {} of {}, readable by any user below {root}",
+            group_thousands(open_files),
+            group_thousands(all_files),
+            if all_files > 0 {
+                100.0 * open_files as f64 / all_files as f64
+            } else {
+                0.0
+            },
+            format_bytes(open_bytes.max(0) as u64),
+            format_bytes(all_bytes.max(0) as u64),
         )),
     })
 }

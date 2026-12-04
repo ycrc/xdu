@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{IsTerminal, stderr};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -289,9 +290,12 @@ fn crawl(
                                     .follow_links(false)
                                     .process_read_dir(move |depth, dir, _, children| {
                                         // A failed stat leaves `None`; the driver repeats it to
-                                        // classify and report the error.
+                                        // classify and report the error. A directory is
+                                        // stated for its own mode, which the summary records;
+                                        // a failed one is recorded as unknown, not retried.
                                         for child in children.iter_mut().flatten() {
-                                            if child.file_type.is_file() {
+                                            if child.file_type.is_file() || child.file_type.is_dir()
+                                            {
                                                 child.client_state = child.metadata().ok();
                                             }
                                         }
@@ -325,6 +329,29 @@ fn crawl(
                                 schema.clone(),
                                 root,
                             );
+
+                            // The walk reports its own root and everything below it; the
+                            // directories from the crawl root down to the walk root's parent
+                            // are stated here, so every summary row on a file's path can
+                            // carry a mode. A failed stat leaves the mode unknown.
+                            if let Ok(rel) = item.path.strip_prefix(top_dir) {
+                                let mut dir = top_dir.to_path_buf();
+                                let mut chain = vec![dir.clone()];
+                                let parts: Vec<_> = rel.components().collect();
+                                for part in parts.iter().take(parts.len().saturating_sub(1)) {
+                                    dir.push(part);
+                                    chain.push(dir.clone());
+                                }
+                                if parts.is_empty() {
+                                    chain.clear();
+                                }
+                                for dir in chain {
+                                    if let Ok(meta) = fs::symlink_metadata(&dir) {
+                                        let (path_str, _) = lossy_path(&dir);
+                                        buffer.add_dir(&path_str, (meta.mode() & 0o7777) as i64)?;
+                                    }
+                                }
+                            }
 
                             let mut last_bar_update = Instant::now();
                             let bar_interval = Duration::from_millis(100);
@@ -481,6 +508,11 @@ fn crawl(
                                     // Directories carry no row, but each one proves the walk
                                     // is alive: count it for the quiet-branch message below.
                                     dirs_visited += 1;
+                                    if let Some(meta) = entry.client_state.take() {
+                                        let path = entry.path();
+                                        let (path_str, _) = lossy_path(&path);
+                                        buffer.add_dir(&path_str, (meta.mode() & 0o7777) as i64)?;
+                                    }
                                 }
 
                                 // Update progress bars periodically

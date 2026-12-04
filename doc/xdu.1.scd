@@ -365,8 +365,10 @@ partition is never written over the marker.
 Each partition also holds a directory summary, _OUTDIR_/<partition>/.xdu-dirs,
 or the key of that name in an S3 index: one row for each directory holding the
 partition's files, and for each directory above one up to _DIR_, with the
-number of files and bytes at or below it and the newest and oldest of their
-times. A directory spanning several partitions, such as _DIR_ itself, has a row
+number of files and bytes at or below it, the newest and oldest of their
+times, and the directory's own permission bits (dir_mode, -1 where none was
+recorded). *xdu* stats each directory it walks for that mode, one stat beside
+those of its files. A directory spanning several partitions, such as _DIR_ itself, has a row
 in each, and a reader adds them up. The summary is Parquet but its name does
 not end in .parquet, so no reader takes it for a chunk. It is written after the
 partition's chunks, the same way, and removed with them; in S3 a *-p* run reads
@@ -375,9 +377,9 @@ records dir_summary=1 only when every partition's summary is current: after a
 full run, or after a *-p* run over an index whose marker already said so for
 the same _DIR_, which it records as summary_root. A run
 by an *xdu* that keeps no summaries writes a marker without it, and the next
-full run restores it. While it crawls a partition, *xdu* holds about 160 bytes
-in memory for each directory of it until its summary is written, about 3 GB
-for a partition of 20 million directories.
+full run restores it. While it crawls a partition, *xdu* holds about 170 bytes
+in memory for each directory of it, those holding no files included, until its
+summary is written: about 3.4 GB for a partition of 20 million directories.
 
 Paths are stored as UTF-8. A filename containing invalid UTF-8 is stored with
 replacement characters, so that row no longer names a real file: it cannot be

@@ -263,6 +263,16 @@ add the file row at exactly that path, or fall back to the file rows when one ex
 *Horizon: near-term · Depends on: the directory summary · Refs: spec/directory-summary review cycle 3*
 **Seed:** [`issues/summary-lossy-path-collision.md`](issues/summary-lossy-path-collision.md)
 
+## A glob's `*` matches no path holding a newline
+
+`glob_to_regex` turns `*` into RE2's `.*`, which stops at a newline, so `-p '*'` misses the 115
+newline paths of the project index. `(?s)` fixes it but leads the `xdu-cp`/`xdu-mv` filter tests
+into an assertion in DuckDB 1.4.4's compressed materialization, which `--regex` reaches on `main`
+too. The intent is to land `(?s)` once that is avoided, and to learn what a release build returns.
+
+*Horizon: near-term · Depends on: — · Refs: spec/directory-mode review cycle 1*
+**Seed:** [`issues/glob-star-misses-newline-paths.md`](issues/glob-star-misses-newline-paths.md)
+
 ## Bulk operations: `xdu-tar` slice archives for backup
 
 Second in the theme, after `xdu-cp` and `xdu-mv`, and built on their select-act engine, on `main`
