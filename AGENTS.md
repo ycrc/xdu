@@ -888,7 +888,10 @@ kept **in lockstep** with this section (this file wins if they drift). The `xdu-
   from `src/cli.rs`. The `.scd` sources carry **no version string**, so a pure version bump does not
   touch them — they change only when the CLI changes.
 - Release profile (`Cargo.toml`): `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`.
-- Release tarball layout is a contract: `bin/{xdu,xdu-find,xdu-view,xdu-rm,xdu-cp,xdu-mv}` +
+- Release tarball layout is a contract: the eleven user-facing binaries in `bin/` (`xdu`,
+  `xdu-find`, `xdu-view`, `xdu-rm`, `xdu-cp`, `xdu-mv`, `xdu-du`, `xdu-diff`, `xdu-report`,
+  `xdu-query`, `xdu-inspect`; the lists in `release.yaml`, `install.sh`, `check.sh` and the
+  `Dockerfile` must agree) +
   `share/{man/man1/*.1, bash-completion/completions/*, zsh/site-functions/*}` +
   `lib/xdu/extensions/{name}.duckdb_extension` (the pinned DuckDB extensions, one per entry, built
   for that tarball's engine version and platform; flat, no version or platform directories).

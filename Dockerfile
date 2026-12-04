@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 
-# Multi-stage build for the eight xdu binaries (xdu, xdu-find, xdu-view, xdu-rm, xdu-cp, xdu-mv,
-# xdu-du, xdu-diff) and the DuckDB extensions they load from /usr/local/lib/xdu/extensions.
+# Multi-stage build for the eleven xdu binaries (xdu, xdu-find, xdu-view, xdu-rm, xdu-cp, xdu-mv,
+# xdu-du, xdu-diff, xdu-report, xdu-query, xdu-inspect) and the DuckDB extensions they load from
+# /usr/local/lib/xdu/extensions.
 #
 # Usage:
 #   docker build -t xdu .
@@ -50,7 +51,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
     cargo build --release --locked \
         --bin xdu --bin xdu-find --bin xdu-view --bin xdu-rm --bin xdu-cp --bin xdu-mv \
-        --bin xdu-du --bin xdu-diff \
+        --bin xdu-du --bin xdu-diff --bin xdu-report --bin xdu-query --bin xdu-inspect \
         --example extension-probe && \
     mkdir -p /out/bin /probe && \
     cp target/release/xdu \
@@ -61,6 +62,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
        target/release/xdu-mv \
        target/release/xdu-du \
        target/release/xdu-diff \
+       target/release/xdu-report \
+       target/release/xdu-query \
+       target/release/xdu-inspect \
        /out/bin/ && \
     cp target/release/examples/extension-probe /probe/
 
@@ -89,7 +93,7 @@ RUN apt-get update && \
 RUN groupadd --system xdu && \
     useradd --system --gid xdu --home-dir /home/xdu --create-home xdu
 
-# Install the checked tree whole: the eight user-facing binaries (release profile already strips
+# Install the checked tree whole: the eleven user-facing binaries (release profile already strips
 # them) and lib/xdu/extensions beside them, so the image holds exactly what check.sh loaded.
 COPY --from=builder /out/ /usr/local/
 RUN test -f /usr/local/lib/xdu/extensions/httpfs.duckdb_extension

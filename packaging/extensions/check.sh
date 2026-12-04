@@ -46,7 +46,7 @@ cold_run() {
 }
 
 tar xzf "$tarball" -C "$x"
-for b in xdu xdu-find xdu-view xdu-rm xdu-cp xdu-mv xdu-du xdu-diff; do
+for b in xdu xdu-find xdu-view xdu-rm xdu-cp xdu-mv xdu-du xdu-diff xdu-report xdu-query xdu-inspect; do
     if [ ! -x "$x/bin/$b" ]; then die "tarball has no executable bin/$b"; fi
 done
 cp "$probe" "$x/bin/extension-probe"
@@ -105,7 +105,7 @@ done
 # runtime floor the runner cannot meet shows only when the binary runs. `--version` needs no
 # index and no terminal, so it runs the same way for the TUI as for the batch tools; stdin is
 # /dev/null and stdout a pipe.
-for b in xdu xdu-find xdu-view xdu-rm xdu-cp xdu-mv xdu-du xdu-diff; do
+for b in xdu xdu-find xdu-view xdu-rm xdu-cp xdu-mv xdu-du xdu-diff xdu-report xdu-query xdu-inspect; do
     if ! v=$(cold_run "$x/bin/$b" --version < /dev/null 2>&1); then die "bin/$b --version did not run: $v"; fi
     if ! printf '%s\n' "$v" | grep -Eqx "$b [0-9]+\.[0-9]+\.[0-9]+.*"; then die "bin/$b --version printed '$v', expected '$b <version>'"; fi
 done
