@@ -64,7 +64,11 @@ fn main() -> Result<()> {
         ReportKind::Ext => extension_usage(&conn, &scope, common.top)?,
         ReportKind::Owner { by } => owner_usage(&conn, &scope, by, common.time, common.top)?,
         ReportKind::Age { ref buckets } => age_usage(&conn, &scope, common.time, &buckets.0, now)?,
-        ReportKind::Cold { days, max_depth } => {
+        ReportKind::Cold {
+            days,
+            max_depth,
+            min_share,
+        } => {
             // Directories are named relative to the crawl root, which only a local index
             // records (its manifest), or yields from its paths.
             let IndexLocator::Local(ref path) = index else {
@@ -84,6 +88,7 @@ fn main() -> Result<()> {
                 &root,
                 common.time,
                 cutoff,
+                min_share,
                 max_depth,
                 common.top,
             )?

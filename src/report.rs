@@ -444,24 +444,36 @@ pub fn age_usage(
 }
 
 /// The highest directories, down to `max_depth` below the crawl `root`, whose every file has
-/// `time` before `cutoff` (epoch seconds), largest first, each with the user owning most of
-/// its bytes, that user's share, and the group of those files.
+/// `time` before `cutoff` (epoch seconds), or with `min_share` at least that fraction of their
+/// bytes in such files, largest first, each with the user owning most of its bytes, that user's
+/// share, and the group of those files.
 ///
 /// Files fold into their own directory first, keyed by owner, so the rollup to ancestors runs
 /// over directories rather than files: tens of millions of rows on a billion-file index. A
-/// directory is listed when it is cold and its parent is not, so a cold subtree appears once,
-/// at its top. The index holds files only: a directory with no files below it has no time and
-/// is never listed, and one recent file keeps every directory above it from being cold.
+/// directory is listed when it is cold and no directory above it is, so a cold subtree appears
+/// once, at its top. Every file before the cutoff is a property each child inherits from its
+/// parent, but a byte share is not: a directory can fall short between a cold parent and a cold
+/// child, and testing only the parent would list both and count the child's bytes twice. The
+/// index holds files only: a directory with no files below it has no time and is never listed,
+/// and without `min_share` one recent file keeps every directory above it from being cold.
+#[allow(clippy::too_many_arguments)]
 pub fn cold_directories(
     conn: &Connection,
     scope: &Scope,
     root: &str,
     time: TimeField,
     cutoff: i64,
+    min_share: Option<f64>,
     max_depth: usize,
     top: usize,
 ) -> Result<Table> {
     let max_depth = max_depth.max(1);
+    // A share is a parsed f64, so its text carries no SQL. A directory of empty files has no
+    // share and is never cold by one.
+    let cold = match min_share {
+        None => format!("newest < {cutoff}"),
+        Some(f) => format!("bytes > 0 AND cold >= {f:?} * bytes"),
+    };
     // `path` is `<root>/<rel>`; the root is quoted, and only its length reaches the text
     // unquoted.
     let sql = format!(
@@ -471,26 +483,33 @@ pub fn cold_directories(
             FROM {from} WHERE starts_with(path, {root_slash}) {and_filter}), \
          dirs AS ( \
             SELECT string_split(dir, '/') AS parts, uid, gid, max(t) AS newest, \
-                   sum(size) AS bytes, count(*) AS files \
+                   sum(size) AS bytes, \
+                   coalesce(sum(size) FILTER (WHERE t < {cutoff}), 0) AS cold, \
+                   count(*) AS files \
             FROM files WHERE dir <> '' GROUP BY dir, uid, gid), \
          anc AS ( \
-            SELECT array_to_string(parts[1:k], '/') AS d, \
-                   CASE WHEN k > 1 THEN array_to_string(parts[1:k - 1], '/') END AS parent, \
-                   k AS depth, uid, gid, newest, bytes, files \
+            SELECT array_to_string(parts[1:k], '/') AS d, k AS depth, uid, gid, newest, \
+                   bytes, cold, files \
             FROM (SELECT *, unnest(range(1, least(len(parts), {max_depth}) + 1)) AS k \
                   FROM dirs)), \
          owners AS ( \
-            SELECT d, parent, depth, uid, gid, max(newest) AS newest, sum(bytes) AS bytes, \
-                   sum(files) AS files \
-            FROM anc GROUP BY d, parent, depth, uid, gid), \
+            SELECT d, depth, uid, gid, max(newest) AS newest, sum(bytes) AS bytes, \
+                   sum(cold) AS cold, sum(files) AS files \
+            FROM anc GROUP BY d, depth, uid, gid), \
          agg AS ( \
-            SELECT d, parent, depth, max(newest) AS newest, sum(bytes)::BIGINT AS bytes, \
-                   sum(files)::BIGINT AS files, \
+            SELECT d, depth, max(newest) AS newest, sum(bytes)::BIGINT AS bytes, \
+                   sum(cold)::BIGINT AS cold, sum(files)::BIGINT AS files, \
                    arg_max({{'uid': uid, 'gid': gid, 'bytes': bytes}}, bytes) AS top \
-            FROM owners GROUP BY d, parent, depth) \
-         SELECT a.d, a.files, a.bytes, a.newest, a.top.uid, a.top.gid, a.top.bytes::BIGINT \
-         FROM agg a LEFT JOIN agg p ON p.d = a.parent AND p.depth = a.depth - 1 \
-         WHERE a.newest < {cutoff} AND (a.depth = 1 OR p.newest >= {cutoff}) \
+            FROM owners GROUP BY d, depth), \
+         colds AS (SELECT * FROM agg WHERE {cold}), \
+         covered AS ( \
+            SELECT DISTINCT c.d FROM ( \
+                SELECT d, array_to_string(string_split(d, '/')[1:k], '/') AS above \
+                FROM (SELECT d, unnest(range(1, depth)) AS k FROM colds)) c \
+            JOIN colds a ON a.d = c.above) \
+         SELECT a.d, a.files, a.bytes, a.cold, a.newest, a.top.uid, a.top.gid, \
+                a.top.bytes::BIGINT \
+         FROM colds a ANTI JOIN covered USING (d) \
          ORDER BY a.bytes DESC, a.d {lim}",
         start = root.chars().count() + 2,
         t = time.column(),
@@ -514,6 +533,7 @@ pub fn cold_directories(
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
                 r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -524,33 +544,39 @@ pub fn cold_directories(
         TimeField::Ctime => "newest ctime",
     };
     let n = rows.len();
+    let date = format_epoch(cutoff).chars().take(10).collect::<String>();
+    let mut columns = vec!["directory", "files", "bytes"];
+    if min_share.is_some() {
+        columns.push("cold share");
+    }
+    columns.extend([newest, "top owner", "owner share", "group"]);
     Ok(Table {
-        title: format!(
-            "Highest directories whose every file has {} before {} (depth <= {max_depth})",
-            time.column(),
-            format_epoch(cutoff).chars().take(10).collect::<String>()
-        ),
-        columns: vec![
-            "directory",
-            "files",
-            "bytes",
-            newest,
-            "top owner",
-            "owner share",
-            "group",
-        ],
+        title: match min_share {
+            None => format!(
+                "Highest directories whose every file has {} before {date} (depth <= {max_depth})",
+                time.column()
+            ),
+            Some(f) => format!(
+                "Highest directories with at least {f} of their bytes in files with {} before \
+                 {date} (depth <= {max_depth})",
+                time.column()
+            ),
+        },
+        columns,
         rows: rows
             .into_iter()
-            .map(|(d, n, b, t, uid, gid, ub)| {
-                vec![
-                    Cell::Text(d),
-                    Cell::Count(n),
-                    Cell::Bytes(b),
+            .map(|(d, n, b, c, t, uid, gid, ub)| {
+                let mut row = vec![Cell::Text(d), Cell::Count(n), Cell::Bytes(b)];
+                if min_share.is_some() {
+                    row.push(share(c, b));
+                }
+                row.extend([
                     Cell::Date(t),
                     Cell::Text(user_name(uid)),
                     share(ub, b),
                     Cell::Text(group_name(gid)),
-                ]
+                ]);
+                row
             })
             .collect(),
         footer: Some(format!(

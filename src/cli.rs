@@ -716,6 +716,11 @@ pub enum ReportKind {
         /// Deepest directory level considered, counted from the crawl root
         #[arg(long, value_name = "N", default_value_t = 4)]
         max_depth: usize,
+
+        /// Count a directory as cold when at least this fraction of its bytes is in files
+        /// older than DAYS, e.g. 0.99, instead of requiring every file to be
+        #[arg(long, value_name = "F", value_parser = parse_share)]
+        min_share: Option<f64>,
     },
     /// Files any user can read, per top-level directory, largest first: others may read the
     /// file and search every directory from the crawl root down to it. Needs an index whose
@@ -779,6 +784,15 @@ fn parse_bucket_edges(s: &str) -> Result<BucketEdges, String> {
         return Err("bucket edges must be positive and strictly ascending, e.g. 30,90,365".into());
     }
     Ok(BucketEdges(edges))
+}
+
+fn parse_share(s: &str) -> Result<f64, String> {
+    match s.trim().parse::<f64>() {
+        Ok(f) if f > 0.0 && f <= 1.0 => Ok(f),
+        _ => Err(format!(
+            "'{s}' is not a fraction above 0 and at most 1, e.g. 0.99"
+        )),
+    }
 }
 
 /// The options every `xdu-report` report takes, accepted before or after the report name.

@@ -58,8 +58,10 @@ an error. Root, reading every partition, reports on the whole index.
 	cold subtree appears once, at its top. Each row names the user owning most
 	of its bytes, that user's share, and the group of those files. The index
 	holds files only: a directory with no files below it is never listed, and
-	one recent file keeps every directory above it from being cold. Takes a
-	local index.
+	one recent file keeps every directory above it from being cold. With
+	*--min-share* a directory is cold when that fraction of its bytes is in
+	files older than _DAYS_, and each row adds the cold share; a cold subtree
+	is still listed once, at its highest cold directory. Takes a local index.
 
 *open*
 	Files any user can read, per top-level directory, largest first: the file
@@ -127,6 +129,11 @@ The options are accepted before or after the report name.
 *--max-depth* _N_
 	For *cold*, the deepest directory level considered. Default 4.
 
+*--min-share* _F_
+	For *cold*, the fraction of a directory's bytes, above 0 and at most 1,
+	that must be in files older than _DAYS_. Without it every file must be.
+	A directory holding only empty files has no share and is not listed.
+
 *-h*, *--help*
 	Print help information.
 
@@ -171,6 +178,10 @@ How old one project's data is:
 Directories nothing has modified in two years, three levels deep:
 
 	xdu-report cold 730 -i /index/project --max-depth 3
+
+Directories with 99% of their bytes unread for two years, six levels deep:
+
+	xdu-report cold 730 -i /index/project --time atime --max-depth 6 --min-share 0.99
 
 Files anyone on the system can read, for every top-level directory:
 

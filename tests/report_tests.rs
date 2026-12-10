@@ -169,6 +169,61 @@ fn test_age_lists_every_bucket_with_a_cumulative_share() {
 }
 
 #[test]
+fn test_cold_min_share_counts_a_directory_by_its_cold_bytes() {
+    let (_tmp, index) = indexed();
+    let rows = |share: &str| -> Vec<(String, String, String)> {
+        let (out, _) = report(&index, &["cold", "365", "--min-share", share, "-f", "csv"]);
+        csv_rows(&out)
+            .into_iter()
+            .map(|r| (r[0].clone(), r[2].clone(), r[3].clone()))
+            .collect()
+    };
+    let row = |d: &str, b: &str, s: &str| (d.to_string(), b.to_string(), s.to_string());
+    // bob holds 4100 old bytes beside a 10-byte new file: 0.9976 cold, so at 0.99 it is
+    // listed whole and bob/old below it is not. alice is 2500 of 3580 bytes, 0.698.
+    assert_eq!(
+        rows("0.99"),
+        vec![
+            row("bob", "4110", "0.997567"),
+            row("carol", "300", "1.000000")
+        ]
+    );
+    assert_eq!(
+        rows("0.6"),
+        vec![
+            row("bob", "4110", "0.997567"),
+            row("alice", "3580", "0.698324"),
+            row("carol", "300", "1.000000"),
+        ]
+    );
+    // Above bob's share, bob falls short and its cold child is listed in its place.
+    assert_eq!(
+        rows("0.999"),
+        vec![
+            row("bob/old", "4100", "1.000000"),
+            row("carol", "300", "1.000000")
+        ]
+    );
+
+    for bad in ["0", "1.5", "x"] {
+        let (_, err, ok) = run_with_stdin(
+            "xdu-report",
+            &[
+                "cold",
+                "365",
+                "--min-share",
+                bad,
+                "-i",
+                index.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert!(!ok, "--min-share {bad} was accepted");
+        assert!(err.contains("not a fraction"), "{err}");
+    }
+}
+
+#[test]
 fn test_cold_lists_each_cold_subtree_once_at_its_top() {
     let (_tmp, index) = indexed();
     let (out, _) = report(&index, &["cold", "365", "-f", "csv"]);
