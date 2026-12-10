@@ -406,6 +406,9 @@ packaging/extensions/   # footer.sh (check an extension's engine/platform footer
                  # the host's CA bundle; check.sh and the test legs run it)
 packaging/rpm/   # xdu.spec: ad-hoc / COPR-style EL build from the source tag; no workflow runs it
                  # (see issues/native-os-packages-deb-rpm.md)
+contrib/scheduled-scans/   # operator scripts, not shipped: xdu-scan.sh (one fileset from its newest
+                 # snapshot or live, per a site .conf) and make-scrontab.sh; site configs stay
+                 # out of the repo
 .agents/         # the spec-driven "software factory" (see below)
 spec/{slug}/     # committed, dated per-feature design records the factory produces (retained on merge)
 issues/{slug}.md # deferred code work, pre-shaped (status: unshaped); /xdu-feature promotes one to a GOAL
